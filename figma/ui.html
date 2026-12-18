@@ -1,0 +1,253 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px; font: 12px/1.4 Inter, system-ui, sans-serif;
+    background: var(--figma-color-bg, #fff); color: var(--figma-color-text, #222);
+    display: flex; flex-direction: column; gap: 10px; height: 100vh;
+  }
+  .status { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #999; flex: none; }
+  .dot.on { background: #14ae5c; }
+  .dot.wait { background: #e2b340; }
+  .peers { display: flex; gap: 12px; color: var(--figma-color-text-secondary, #666); }
+  .peers span { display: flex; align-items: center; gap: 4px; }
+  .card { border: 1px solid var(--figma-color-border, #e5e5e5); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .sel { color: var(--figma-color-text-secondary, #666); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  select { font: inherit; padding: 4px; border-radius: 4px; border: 1px solid var(--figma-color-border, #ccc); background: var(--figma-color-bg, #fff); color: inherit; }
+  button {
+    font: inherit; font-weight: 600; padding: 8px; border: 0; border-radius: 6px; cursor: pointer;
+    background: var(--figma-color-bg-brand, #0d99ff); color: var(--figma-color-text-onbrand, #fff);
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  #log { flex: 1; overflow: auto; font: 11px/1.4 ui-monospace, Consolas, monospace; color: var(--figma-color-text-secondary, #666);
+    background: var(--figma-color-bg-secondary, #f5f5f5); border-radius: 6px; padding: 6px; white-space: pre-wrap; }
+  .err { color: #e5484d; }
+</style>
+</head>
+<body>
+  <div class="status"><div id="dot" class="dot"></div><span id="statusText">Starting…</span></div>
+  <div class="peers">
+    <span><div id="p-ai" class="dot"></div>AI</span>
+    <span><div id="p-roblox" class="dot"></div>Roblox</span>
+    <span><div id="p-blender" class="dot"></div>Blender</span>
+  </div>
+  <div class="card">
+    <div id="sel" class="sel">Nothing selected</div>
+    <label>Roblox layout
+      <select id="mode">
+        <option value="scale">Scale (responsive)</option>
+        <option value="offset">Offset (exact pixels)</option>
+      </select>
+    </label>
+    <button id="send" disabled>Send selection to Roblox</button>
+  </div>
+  <div id="log"></div>
+<script>
+const BRIDGE = 'http://localhost:38741'; // Figma only allows localhost URLs for development plugins
+const SID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+let online = false;
+let selectionCount = 0;
+let fileName = 'Figma';
+let fileKey = null;
+let greeted = false; // said hello to the bridge with the current file
+let fileKnown = false; // code.js told us which file this is
+const waiting = new Map();
+let nextId = 1;
+
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(text, isError) {
+  const line = document.createElement('div');
+  line.textContent = new Date().toLocaleTimeString() + '  ' + text;
+  if (isError) line.className = 'err';
+  $('log').appendChild(line);
+  while ($('log').children.length > 60) $('log').firstChild.remove();
+  $('log').scrollTop = 1e9;
+}
+
+function render() {
+  $('dot').className = 'dot ' + (online ? 'on' : 'wait');
+  $('statusText').textContent = online ? 'Connected to Roblox Studio Bridge' : 'Looking for the Roblox Studio Bridge…';
+  $('send').disabled = !online || selectionCount === 0;
+}
+
+function setPeers(status) {
+  if (!status || !status.clients) return;
+  for (const name of ['ai', 'roblox', 'blender']) {
+    const c = status.clients[name];
+    $('p-' + name).className = 'dot' + (c && c.online ? ' on' : '');
+  }
+}
+
+async function api(method, path, body) {
+  const res = await fetch(BRIDGE + path, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((data && data.error) || 'HTTP ' + res.status);
+  return data;
+}
+
+// Ask the plugin main thread (code.js) to run an op against the document.
+function callMain(op, args) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    waiting.set(id, { resolve, reject });
+    parent.postMessage({ pluginMessage: { type: 'cmd', id, op, args: args || {} } }, '*');
+  });
+}
+
+function b64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+async function pngToRgba(bytes) {
+  const blob = new Blob([bytes], { type: 'image/png' });
+  const bmp = await createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  const width = bmp.width;
+  const height = bmp.height;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0);
+  const data = ctx.getImageData(0, 0, width, height).data;
+  if (bmp.close) bmp.close();
+  return { width, height, rgba_b64: b64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) };
+}
+
+// Turn PNG bytes from code.js into what Roblox/the AI need: RGBA pixels for images, base64 PNG for screenshots.
+async function hydrate(v) {
+  if (v instanceof Uint8Array || v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) v[i] = await hydrate(v[i]);
+    return v;
+  }
+  if (v.png instanceof Uint8Array) {
+    Object.assign(v, await pngToRgba(v.png));
+    delete v.png;
+  }
+  if (v.png_raw instanceof Uint8Array) {
+    v.png_b64 = b64(v.png_raw);
+    delete v.png_raw;
+  }
+  for (const k of Object.keys(v)) v[k] = await hydrate(v[k]);
+  return v;
+}
+
+async function runOp(op, args) {
+  let result = await hydrate(await callMain(op, args));
+  if (result && result.__push) {
+    const p = result.__push;
+    const r = await api('POST', '/push', { target: p.target, op: p.op, args: p.args, from: 'figma' });
+    log(`Sent ${result.frames} frame(s) to ${p.target}${r.delivered ? '' : ' (queued until it connects)'}`);
+    for (const w of result.warnings || []) log(w, true);
+    result = { pushed: true, frames: result.frames, delivered: r.delivered };
+  }
+  return result;
+}
+
+async function handle(msg) {
+  try {
+    const result = await runOp(msg.op, msg.args);
+    if (msg.kind === 'cmd') await api('POST', '/result', { id: msg.id, ok: true, result });
+    if (msg.from && !['roblox', 'blender', 'figma', 'test'].includes(msg.from)) log('AI (' + msg.from + '): ' + msg.op);
+  } catch (e) {
+    log(msg.op + ' failed: ' + e.message, true);
+    if (msg.kind === 'cmd') await api('POST', '/result', { id: msg.id, ok: false, error: e.message }).catch(() => {});
+  }
+}
+
+async function pollLoop() {
+  let failures = 0;
+  // wait (briefly) for code.js to say which file this is, so the bridge learns the file on the first hello
+  for (let i = 0; i < 20 && !fileKnown; i++) await sleep(100);
+  for (;;) {
+    try {
+      if (!greeted) {
+        const info = { app: 'Figma', file: fileName };
+        if (fileKey) info.file_key = fileKey;
+        setPeers(await api('POST', '/hello', { client: 'figma', sid: SID, info }));
+        greeted = true;
+        failures = 0;
+        if (!online) {
+          online = true;
+          log('Connected to the Roblox Studio Bridge');
+          render();
+        }
+      }
+      const data = await api('GET', `/poll?client=figma&wait=20&sid=${SID}`);
+      for (const m of data.messages || []) handle(m);
+      if (data.hello) greeted = false; // the bridge restarted and wants us to introduce ourselves again
+    } catch (e) {
+      greeted = false;
+      failures++;
+      if (online || failures === 1) log('Waiting for the bridge (it starts with Windows, or when your AI or Blender needs it)…');
+      online = false;
+      render();
+      await sleep(Math.min(2000 + failures * 1000, 10000));
+    }
+  }
+}
+
+async function statusLoop() {
+  for (;;) {
+    if (online) {
+      try {
+        setPeers(await api('GET', '/status'));
+      } catch (e) {}
+    }
+    await sleep(4000);
+  }
+}
+
+window.onmessage = (event) => {
+  const msg = event.data && event.data.pluginMessage;
+  if (!msg) return;
+  if (msg.type === 'result') {
+    const w = waiting.get(msg.id);
+    if (!w) return;
+    waiting.delete(msg.id);
+    msg.ok ? w.resolve(msg.result) : w.reject(new Error(msg.error));
+  } else if (msg.type === 'selection') {
+    selectionCount = msg.count;
+    const newName = msg.file || fileName;
+    const newKey = msg.file_key || fileKey;
+    if (online && (newName !== fileName || newKey !== fileKey)) greeted = false; // e.g. the file was renamed: tell the bridge
+    fileName = newName;
+    fileKey = newKey;
+    fileKnown = true;
+    $('sel').textContent = msg.count === 0 ? 'Nothing selected' : `${msg.count} selected: ${msg.names.join(', ')}${msg.count > 3 ? '…' : ''}`;
+    render();
+  }
+};
+
+$('send').onclick = async () => {
+  $('send').disabled = true;
+  try {
+    await runOp('send_selection_to', { to: 'roblox', mode: $('mode').value });
+  } catch (e) {
+    log(e.message, true);
+    parent.postMessage({ pluginMessage: { type: 'notify', text: e.message, error: true } }, '*');
+  }
+  render();
+};
+
+parent.postMessage({ pluginMessage: { type: 'ready' } }, '*');
+render();
+pollLoop();
+statusLoop();
+</script>
+</body>
+</html>

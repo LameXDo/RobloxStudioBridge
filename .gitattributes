@@ -1,0 +1,9 @@
+* text=auto eol=lf
+# Windows scripts keep CRLF line endings (cmd.exe needs them), also in GitHub's ZIP downloads
+*.cmd -text
+*.bat -text
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+*.png binary
+*.jpg binary
+*.rbxl binary

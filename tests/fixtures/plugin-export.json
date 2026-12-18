@@ -1,0 +1,213 @@
+{
+ "id": "3:2",
+ "name": "Link Mode Compare",
+ "type": "FRAME",
+ "w": 1280,
+ "h": 720,
+ "cx": 640,
+ "cy": 360,
+ "rotation": 0,
+ "visible": true,
+ "opacity": 1,
+ "fills": [
+  {
+   "type": "SOLID",
+   "color": [
+    0.0784,
+    0.0863,
+    0.1216
+   ],
+   "opacity": 1
+  }
+ ],
+ "radius": 0,
+ "clips": true,
+ "children": [
+  {
+   "id": "3:3",
+   "name": "Panel",
+   "type": "RECTANGLE",
+   "w": 600,
+   "h": 400,
+   "cx": 640,
+   "cy": 360,
+   "rotation": 0,
+   "visible": true,
+   "opacity": 0.95,
+   "fills": [
+    {
+     "type": "SOLID",
+     "color": [
+      0.1686,
+      0.2275,
+      0.5489999999999999
+     ],
+     "opacity": 1
+    }
+   ],
+   "strokes": [
+    {
+     "type": "SOLID",
+     "color": [
+      1,
+      1,
+      1
+     ],
+     "opacity": 1
+    }
+   ],
+   "strokeWeight": 3,
+   "radius": 28
+  },
+  {
+   "id": "3:4",
+   "name": "Title",
+   "type": "TEXT",
+   "w": 600,
+   "h": 53,
+   "cx": 640,
+   "cy": 216.5,
+   "rotation": 0,
+   "visible": true,
+   "opacity": 1,
+   "text": {
+    "characters": "SETTINGS",
+    "fontSize": 44,
+    "family": "Inter",
+    "style": "Bold",
+    "weight": 700,
+    "alignH": "CENTER",
+    "alignV": "TOP",
+    "autoResize": "HEIGHT",
+    "fills": [
+     {
+      "type": "SOLID",
+      "color": [
+       1,
+       1,
+       1
+      ],
+      "opacity": 1
+     }
+    ]
+   }
+  },
+  {
+   "id": "3:5",
+   "name": "Subtitle",
+   "type": "TEXT",
+   "w": 600,
+   "h": 24,
+   "cx": 640,
+   "cy": 272,
+   "rotation": 0,
+   "visible": true,
+   "opacity": 1,
+   "text": {
+    "characters": "Made in Figma by Claude, sent to Roblox",
+    "fontSize": 20,
+    "family": "Inter",
+    "style": "Regular",
+    "weight": 400,
+    "alignH": "CENTER",
+    "alignV": "TOP",
+    "autoResize": "HEIGHT",
+    "fills": [
+     {
+      "type": "SOLID",
+      "color": [
+       0.7881999999999999,
+       0.8234999999999999,
+       1
+      ],
+      "opacity": 1
+     }
+    ]
+   }
+  },
+  {
+   "id": "3:6",
+   "name": "Avatar",
+   "type": "ELLIPSE",
+   "w": 80,
+   "h": 80,
+   "cx": 640,
+   "cy": 350,
+   "rotation": 0,
+   "visible": true,
+   "opacity": 1,
+   "fills": [
+    {
+     "type": "SOLID",
+     "color": [
+      1,
+      0.7608,
+      0.102
+     ],
+     "opacity": 1
+    }
+   ],
+   "radius": 0
+  },
+  {
+   "id": "3:7",
+   "name": "PlayButton",
+   "type": "FRAME",
+   "w": 240,
+   "h": 70,
+   "cx": 640,
+   "cy": 475,
+   "rotation": 0,
+   "visible": true,
+   "opacity": 1,
+   "fills": [
+    {
+     "type": "SOLID",
+     "color": [
+      0.1333,
+      0.7725,
+      0.3686
+     ],
+     "opacity": 1
+    }
+   ],
+   "radius": 35,
+   "clips": true,
+   "children": [
+    {
+     "id": "3:8",
+     "name": "Label",
+     "type": "TEXT",
+     "w": 240,
+     "h": 34,
+     "cx": 640,
+     "cy": 475,
+     "rotation": 0,
+     "visible": true,
+     "opacity": 1,
+     "text": {
+      "characters": "PLAY",
+      "fontSize": 28,
+      "family": "Inter",
+      "style": "Bold",
+      "weight": 700,
+      "alignH": "CENTER",
+      "alignV": "TOP",
+      "autoResize": "HEIGHT",
+      "fills": [
+       {
+        "type": "SOLID",
+        "color": [
+         1,
+         1,
+         1
+        ],
+        "opacity": 1
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

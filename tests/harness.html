@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<body style="font: 12px system-ui; display: flex; gap: 16px">
+<!-- Stands in for Figma: ui.html runs in a sandboxed (origin "null") iframe and talks to this page as if it were code.js. -->
+<iframe id="ui" src="/figma/ui.html" width="300" height="400" style="border: 1px solid #ccc"></iframe>
+<pre id="out"></pre>
+<script>
+window.messages = [];
+async function testPng() {
+  const c = document.createElement('canvas');
+  c.width = 4;
+  c.height = 2;
+  const x = c.getContext('2d');
+  x.fillStyle = 'rgb(255,0,0)';
+  x.fillRect(0, 0, 2, 2);
+  x.fillStyle = 'rgb(0,0,255)';
+  x.fillRect(2, 0, 2, 2);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+window.addEventListener('message', async (e) => {
+  const m = e.data && e.data.pluginMessage;
+  if (!m) return;
+  window.messages.push({ type: m.type, op: m.op });
+  document.getElementById('out').textContent = JSON.stringify(window.messages, null, 1);
+  const ui = document.getElementById('ui').contentWindow;
+  const reply = (msg) => ui.postMessage({ pluginMessage: msg }, '*');
+  if (m.type === 'ready') reply({ type: 'selection', count: 1, names: ['Main Menu'], file: 'Harness' });
+  if (m.type !== 'cmd') return;
+  const png = await testPng();
+  if (m.op === 'export_selection') {
+    reply({ type: 'result', id: m.id, ok: true, result: { frames: [{ id: '1:1', name: 'Icon', type: 'VECTOR', w: 4, h: 2, cx: 2, cy: 1, image: { png, baked: true } }], warnings: [] } });
+  } else if (m.op === 'screenshot') {
+    reply({ type: 'result', id: m.id, ok: true, result: { png_raw: png, name: 'Icon', width: 4, height: 2 } });
+  } else {
+    reply({ type: 'result', id: m.id, ok: false, error: 'harness: unsupported op ' + m.op });
+  }
+});
+</script>
+</body>
+</html>

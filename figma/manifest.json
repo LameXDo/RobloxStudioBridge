@@ -1,0 +1,15 @@
+{
+  "name": "Roblox Studio Bridge",
+  "id": "robloxstudio-bridge-roblox-blender",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "enablePrivatePluginApi": true,
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": ["http://localhost:38741"],
+    "reasoning": "Talks to the Roblox Studio Bridge app running on this computer to send designs to Roblox Studio."
+  }
+}

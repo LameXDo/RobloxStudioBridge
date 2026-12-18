@@ -1,0 +1,28 @@
+# per-user data (lives in %USERPROFILE%\RobloxStudioBridge, never in the repo)
+config.json
+figma-last-file.json
+*.log
+*.log.old
+reports/
+cache/
+checkpoints/
+runtime/
+*.blend
+*.blend1
+
+# test places can hold your own game and designs: keep them local
+tests/*.rbxlx
+tests/*.rbxl
+
+# screenshots from live testing
+docs/
+
+# tools
+node_modules/
+__pycache__/
+*.pyc
+*.bak-robloxstudio-bridge
+*.tmp-robloxstudio-bridge
+*.part
+.DS_Store
+Thumbs.db

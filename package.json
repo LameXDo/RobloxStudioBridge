@@ -1,0 +1,24 @@
+{
+  "name": "robloxstudio-bridge",
+  "version": "1.5.0",
+  "description": "Links Roblox Studio, Blender and Figma with AI agents (Claude Code, Codex, Cursor, VS Code, ...) through a local MCP server.",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LameXDo/RobloxStudioBridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LameXDo/RobloxStudioBridge/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "RobloxStudioBridge": "bridge/cli.js"
+  },
+  "scripts": {
+    "setup": "node bridge/setup.js",
+    "doctor": "node bridge/setup.js --check",
+    "test": "node tests/run-all.js"
+  }
+}
