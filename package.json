@@ -1,6 +1,6 @@
 {
   "name": "robloxstudio-bridge",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Links Roblox Studio, Blender and Figma with AI agents (Claude Code, Codex, Cursor, VS Code, ...) through a local MCP server.",
   "private": true,
   "repository": {

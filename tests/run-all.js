@@ -4,7 +4,7 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const SUITES = ['test-setup.js', 'test-bridge.js', 'test-cli.js', 'test-figma-rest.js', 'test-figma.js', 'test-figma-launcher.js', 'test-headless.js', 'test-play-tools.js'];
+const SUITES = ['test-setup.js', 'test-bridge.js', 'test-cli.js', 'test-figma-rest.js', 'test-figma.js', 'test-figma-launcher.js', 'test-headless.js', 'test-play-tools.js', 'test-features.js'];
 let failed = 0;
 for (const s of SUITES) {
   const t = Date.now();

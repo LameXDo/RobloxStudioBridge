@@ -10,6 +10,7 @@ const { createStudioView } = require('./studio-view');
 const { decodePng, encodePng } = require('./png');
 const pic = require('./image-compare');
 const sync = require('./sync');
+const placeCheck = require('./place-check');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const list = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);
@@ -88,6 +89,23 @@ function makePlayTools({ cmd, ToolError, bridgeStatus, ensureBridge, httpJson, H
   async function bye(names) {
     if (!names.length) return;
     await httpJson('POST', '/bye', { clients: names }, 3000).catch(() => {});
+  }
+
+  // Studio said "a playtest is already running". If no playtest is connected to the bridge, that record is stale
+  // (a test stopped with Studio's Stop button, or one that crashed): clear it so the next start works.
+  // Returns null when it was cleared, else the reason the test really seems to run.
+  async function clearStuckPlaytest(r) {
+    const wait = r.reason === 'studio_testing' ? 8000 : 2500; // a test that is just starting connects within seconds
+    const ag = await waitAgents({ server: true, clients: 0, timeoutMs: wait });
+    if (ag.some((x) => x.name === 'roblox-server')) return 'A playtest is already running. Stop it first (action "stop"), or work with it (target "server"/"client").';
+    const st = await cmd('roblox', 'playtest_reset', { stop: r.reason === 'studio_testing' }).catch(() => null);
+    if (st && st.edit_mode !== false) {
+      await bye(ag.map((x) => x.name)); // clients left over from the old test
+      views.clear();
+      log(`cleared a stuck playtest record (${r.reason || 'unknown'})`);
+      return null;
+    }
+    return 'Studio reports a playtest is running, but no playtest is connected to the bridge. If Studio is really idle, press Stop (Shift+F5) in Studio, then try again. If Studio shows no test at all, reopen the place.';
   }
 
   async function waitAgents({ server = true, clients = 0, timeoutMs = 60000 }) {
@@ -485,9 +503,15 @@ function makePlayTools({ cmd, ToolError, bridgeStatus, ensureBridge, httpJson, H
           return `Studio is now ${r.mode}${r.note ? ` (${r.note})` : ''}.`;
         }
         if (action === 'status') {
-          const st = await cmd('roblox', 'playtest_status', {});
+          let st = await cmd('roblox', 'playtest_status', {});
           const ag = await agents();
+          // "running" with nothing connected: a stale record (e.g. stopped with Studio's Stop button)
+          if (st.session_running && !ag.some((x) => x.name === 'roblox-server')) {
+            const why = await clearStuckPlaytest({ reason: 'session' });
+            if (!why) st = { ...(await cmd('roblox', 'playtest_status', {})), stale_cleared: true };
+          }
           const lines = [st.edit_mode ? 'Studio is in edit mode (no playtest running).' : 'A playtest is running.'];
+          if (st.stale_cleared) lines.push('(Cleared a playtest record that had ended without telling the bridge.)');
           if (ag.length) lines.push(`Connected: ${ag.map((x) => (x.name === 'roblox-server' ? 'server' : `client ${x.player || x.name.slice(14)}`)).join(', ')}.`);
           if (st.session) lines.push(`Last test started by the bridge: ${st.session.mode}${st.session.done ? `, ended (${st.session.result})` : ', running'}.`);
           return lines.join('\n');
@@ -520,14 +544,25 @@ function makePlayTools({ cmd, ToolError, bridgeStatus, ensureBridge, httpJson, H
         }
         const mode = action === 'multiplayer' ? 'multiplayer' : action === 'run' ? 'run' : 'play';
         const players = mode === 'multiplayer' ? Math.max(1, Math.min(8, a.players || 2)) : 1;
-        // agents left over from an earlier test
-        await bye((await agents()).map((x) => x.name));
-        views.clear();
-        const r = await cmd('roblox', 'playtest_start', { mode, players }, 60000);
-        if (r.already) return 'A playtest is already running. Stop it first (action "stop"), or work with it (target "server"/"client").';
+        // agents left over from an earlier test (they count as connected for a few seconds after it ended)
+        const before = await cmd('roblox', 'playtest_status', {}).catch(() => null);
+        if (before && before.edit_mode && !before.session_running) {
+          await bye((await agents()).map((x) => x.name));
+          views.clear();
+        }
+        let r = await cmd('roblox', 'playtest_start', { mode, players }, 60000);
+        let cleared = false;
+        if (r.already) {
+          const why = await clearStuckPlaytest(r);
+          if (why) return why;
+          cleared = true;
+          r = await cmd('roblox', 'playtest_start', { mode, players }, 60000);
+          if (r.already) return 'Studio still reports a playtest as running. Press Stop (Shift+F5) in Studio, or reopen the place, then try again.';
+        }
         const ag = await waitAgents({ server: true, clients: mode === 'run' ? 0 : players, timeoutMs: mode === 'multiplayer' ? 150000 : 75000 });
         const clients = ag.filter((x) => x.name.startsWith('roblox-client-'));
         const lines = [`Started a ${mode === 'multiplayer' ? `${players}-player multiplayer` : mode} playtest.`];
+        if (cleared) lines.push('(Studio had a stuck "playtest running" record from an earlier test; the bridge cleared it.)');
         lines.push(
           ag.length
             ? `Connected: ${ag.some((x) => x.name === 'roblox-server') ? 'server' : '(no server yet)'}${clients.length ? `, players ${clients.map((x) => x.player || x.name.slice(14)).join(', ')}` : ''}. Use target "server", "client" or a player name with the other tools.`
@@ -832,6 +867,10 @@ function makePlayTools({ cmd, ToolError, bridgeStatus, ensureBridge, httpJson, H
       run: async (a) => {
         if (!path.isAbsolute(String(a.folder || ''))) fail('folder must be an absolute path.');
         const root = path.resolve(a.folder);
+        // the place check compares this place with the folder from now on
+        cmd('roblox', 'place_key', {})
+          .then((pk) => pk && pk.key && placeCheck.rememberFolder(pk.key, root, HOME_DIR))
+          .catch(() => {});
         if (a.direction === 'from_studio') {
           const { how, mappings } = sync.findMappings(root, a.project);
           const roots = mappings.map((m) => m.robloxPath.join('.'));
@@ -946,6 +985,27 @@ function makePlayTools({ cmd, ToolError, bridgeStatus, ensureBridge, httpJson, H
           `Sizes: Figma aspect ${figAspect}, Roblox ${Math.round(tgt.size[0])}×${Math.round(tgt.size[1])} px (aspect ${(tgt.size[0] / tgt.size[1]).toFixed(3)}) on a ${m.screen.join('×')} screen.`,
         ];
         return [{ type: 'image', data: encodePng(side.width, side.height, side.rgba).toString('base64'), mimeType: 'image/png' }, { type: 'text', text: lines.join('\n') }];
+      },
+    },
+    {
+      name: 'roblox_place_check',
+      description:
+        'Check the place open in Studio before you publish it. (1) Older copy: is this an older save than one opened here before (scripts missing, scripts back to an older text, lower place version)? Publishing it would replace newer work. (2) Files: do the scripts match the project folder on disk (missing in Studio, different, other type)? (3) Published-game settings: scripts using EditableImage/EditableMesh need "Allow Mesh / Image APIs" on (the bridge cannot read that setting, so it reminds you), web requests need "Allow HTTP Requests", loadstring needs LoadStringEnabled, and Blender/Figma live previews and Blender animations must be published. Studio runs this by itself when a place opens and shows problems in its Output. accept: true makes the open copy the new reference (after removing scripts on purpose).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          folder: { type: 'string', description: 'Absolute path of the project folder with the script files (default: the folder last used with roblox_sync for this place).' },
+          accept: { type: 'boolean', description: 'This copy is the right one: remember it as the reference.' },
+        },
+      },
+      run: async (a) => {
+        if (a.folder && !path.isAbsolute(String(a.folder))) fail('folder must be an absolute path.');
+        const scan = await cmd('roblox', 'place_scan', {}, 120000);
+        const r = placeCheck.analyze(scan, { folder: a.folder || undefined, accept: !!a.accept, home: HOME_DIR });
+        const lines = [r.text];
+        if (a.accept) lines.push('(This copy is now the reference for later checks.)');
+        if (!r.disk && !a.folder) lines.push('(No project folder known for this place: pass folder, or sync it once with roblox_sync, to compare with your files.)');
+        return lines.join('\n');
       },
     },
     {

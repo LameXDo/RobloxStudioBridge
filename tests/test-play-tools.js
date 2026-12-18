@@ -212,6 +212,12 @@ async function main() {
     roblox: (op, args) => {
       if (op === 'place_key') return { key: 'test-place' };
       if (op === 'playtest_status') return { edit_mode: stopped, session: { mode: 'play', done: stopped } };
+      if (op === 'playtest_start') {
+        const next = startAnswers.shift();
+        if (!next || next === 'THROW') throw new Error('test: the second start was reached');
+        return next;
+      }
+      if (op === 'playtest_reset') return resetAnswer;
       if (op === 'checkpoint_save') return { id: 'test-place/20261216-000000-before-sync', name: args.name, scope: args.paths ? 'paths' : 'place', bytes: 2048, entries: 1, seconds: 0.1 };
       if (op === 'checkpoint_restore') return { restored: ['Workspace (3)'], missing: [], backup: 'test-place/backup', name: 'one' };
       if (op === 'sync_scripts') return { created: args.items.filter((i) => i.class !== 'Folder').map((i) => i.path.join('.')), updated: [], unchanged_count: 0, converted: [], folders: [], deleted: [], mismatched: [], skipped: [] };
@@ -244,6 +250,8 @@ async function main() {
     },
   };
   let stopped = false;
+  let startAnswers = [];
+  let resetAnswer = { edit_mode: true };
   const stops = ['roblox', 'roblox-server', 'roblox-client-player1', 'blender', 'figma'].map((n) => fakeClient(n, rec(n)));
   await new Promise((res) => setTimeout(res, 300));
 
@@ -273,7 +281,7 @@ async function main() {
     return { text: out.result.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n'), error: !!out.result.isError, content: out.result.content };
   };
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '0' } });
-  assert.strictEqual(init.result.serverInfo.version, '1.5.0');
+  assert.strictEqual(init.result.serverInfo.version, '1.6.0');
   const names = (await rpc('tools/list', {})).result.tools.map((t) => t.name);
   for (const n of ['roblox_play', 'roblox_device', 'roblox_play_screenshot', 'roblox_ui_click', 'roblox_ui_check', 'roblox_playtest', 'roblox_perf', 'roblox_checkpoint', 'roblox_sync', 'roblox_compare_ui', 'roblox_ui_to_figma']) assert.ok(names.includes(n), n);
   assert.strictEqual(names.filter((n) => n === 'roblox_play').length, 1);
@@ -362,6 +370,27 @@ async function main() {
   t = await tool('roblox_run_luau', { code: 'return 1', target: 'server' });
   assert.ok(t.error && t.text.includes('No playtest is running'), t.text);
   console.log('stopping a playtest OK (server ends it, agents said goodbye)');
+
+  // Studio says "already running" although no test is connected (a test stopped with Studio's own Stop button):
+  // the bridge clears the record and starts again
+  startAnswers = [{ already: true, reason: 'session', session_age: 300 }, 'THROW'];
+  resetAnswer = { edit_mode: true, session_running: false };
+  t = await tool('roblox_play', { action: 'play' });
+  assert.ok(t.text.includes('the second start was reached'), t.text);
+  let resets = calls.filter((c) => c.op === 'playtest_reset');
+  assert.strictEqual(resets.length, 1);
+  assert.strictEqual(resets[0].args.stop, false);
+  assert.strictEqual(calls.filter((c) => c.op === 'playtest_start').length, 2, 'started again after clearing');
+  // Studio itself is still in a test and it cannot be stopped: say what to do, do not start again
+  startAnswers = [{ already: true, reason: 'studio_testing' }];
+  resetAnswer = { edit_mode: false, session_running: false };
+  t = await tool('roblox_play', { action: 'play' });
+  assert.ok(/press Stop \(Shift\+F5\)/.test(t.text), t.text);
+  resets = calls.filter((c) => c.op === 'playtest_reset');
+  assert.strictEqual(resets.length, 2);
+  assert.strictEqual(resets[1].args.stop, true, 'asks Studio to stop its own test');
+  assert.strictEqual(calls.filter((c) => c.op === 'playtest_start').length, 3);
+  console.log('stuck "playtest already running" record cleared OK');
 
   // /bye fails commands that wait for a client that went away
   const waitCmd = req('POST', '/cmd', { target: 'roblox-client-ghost', op: 'x', args: {}, timeout_ms: 20000 });

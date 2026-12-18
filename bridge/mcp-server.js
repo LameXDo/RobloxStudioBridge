@@ -14,6 +14,9 @@ const figmaRest = require('./figma-rest');
 const { captureWindow } = require('./window-capture');
 const { loadConfig, HOME_DIR, readLastFigmaFile, writeLastFigmaFile } = require('./config');
 const report = require('./report');
+const jobs = require('./blender-jobs');
+const icons = require('./icons');
+const { decodePng } = require('./png');
 
 // Errors that come from the bridge's own code (the Studio plugin, the Blender add-on, the Figma plugin) rather than from
 // the user's request. Code the AI wrote itself (run_luau, run_python) is left out: its errors are the AI's to fix.
@@ -25,7 +28,7 @@ function looksLikeBridgeBug(op, error) {
 
 const PORT = Number(process.env.ROBLOXSTUDIO_BRIDGE_PORT || process.env.CLAUDE_BRIDGE_PORT) || 38741;
 const BRIDGE_JS = path.join(__dirname, 'bridge.js');
-const SERVER_INFO = { name: 'RobloxStudioBridge', version: '1.5.0' };
+const SERVER_INFO = { name: 'RobloxStudioBridge', version: '1.6.0' };
 // hub ids: the current one, and the one used before the rename (so an older hub that is still running is recognised)
 const HUB_IDS = ['robloxstudio-bridge', 'claude-bridge'];
 const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -393,12 +396,45 @@ const TOOLS = [
       else lines.push('○ Figma: app closed and Figma links are not set up. Open the Roblox Studio Bridge plugin in the Figma app, or have the user run `RobloxStudioBridge figma-token` once so Figma links work with the app closed.');
 
       lines.push('(● connected now · ◐ ready, starts or works when needed · ○ needs the user)');
+      if (s.version && s.version !== SERVER_INFO.version) lines.push(`Note: the bridge running is ${s.version} and these tools are ${SERVER_INFO.version}: restart the AI app (or start a new chat) to use the same version.`);
+      if (s.update && s.update.latest) lines.push(`Update available: Roblox Studio Bridge ${s.update.latest} (installed ${s.version}). Tell the user; install it with bridge_update only if they say so.`);
+      const pc = s.place_check;
+      if (pc && (pc.errors || pc.warnings)) {
+        lines.push(`Place check of "${pc.place || 'the open place'}": ${pc.errors} problem(s), ${pc.warnings} warning(s):`);
+        for (const p of list(pc.problems).slice(0, 6)) lines.push(`  ${p.level === 'error' ? '✗' : '!'} ${p.text}`);
+        lines.push('  (roblox_place_check for the full check)');
+      }
+      lines.push(`Setup check page with a Fix button for each part: http://localhost:${PORT}/setup`);
       const errs = report.recentErrors({ sinceMs: 24 * 3600 * 1000 });
       if (errs.length) {
         const e = errs[errs.length - 1];
         lines.push(`Problems logged in the last 24 h: ${errs.length} (latest, ${e.at.slice(11, 16)} UTC in ${e.where || e.source}: ${e.message.replace(/\s+/g, ' ').slice(0, 200)}). If they look like bugs in the bridge, call bridge_report and tell the user how to send the report.`);
       }
       return lines.join('\n');
+    },
+  },
+  {
+    name: 'bridge_update',
+    description:
+      'Look for a newer Roblox Studio Bridge on GitHub (action "check", the default), or install it (action "install"). ' +
+      'Install ONLY when the user said to update: it downloads the new version from GitHub, runs its setup (Studio plugin, Blender add-on, Figma plugin, AI tool settings) and restarts the bridge, which ends tool calls that are running. Afterwards the user reopens their place in Studio and restarts the AI app.',
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['check', 'install'] } } },
+    run: async (a) => {
+      const up = require('./update');
+      const info = await up.check().catch((e) => {
+        throw new ToolError(`Could not reach GitHub: ${e.message}`);
+      });
+      if (!info.available) return `Roblox Studio Bridge ${info.current} is the newest version${up.compare(info.current, info.latest) > 0 ? ` (GitHub has ${info.latest})` : ''}.`;
+      const head = `Roblox Studio Bridge ${info.latest} is out (installed: ${info.current}). ${info.page}${info.notes ? `\nWhat is new:\n${info.notes.split(/\r?\n/).slice(0, 20).join('\n')}` : ''}`;
+      if (a.action !== 'install') return `${head}\nAsk the user before installing it (bridge_update with action "install"), or they can run: RobloxStudioBridge update`;
+      // a separate program, since the setup restarts the bridge (and the MCP server may be restarted by the AI app)
+      const logFile = path.join(HOME_DIR, 'reports', 'update.log');
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      const fd = fs.openSync(logFile, 'w');
+      const child = spawn(process.execPath, [path.join(__dirname, 'cli.js'), 'update', '--yes'], { detached: true, windowsHide: true, stdio: ['ignore', fd, fd], env: { ...process.env, NO_COLOR: '1' } });
+      fs.closeSync(fd);
+      child.unref();
+      return `${head}\nUpdating now in the background (a few minutes; progress in ${logFile} and on http://localhost:${PORT}/setup). The bridge restarts when it is done. Then the user reopens their place in Roblox Studio and restarts this AI app (or starts a new chat) to load the new tools.`;
     },
   },
   {
@@ -773,25 +809,138 @@ const TOOLS = [
   {
     name: 'blender_to_roblox',
     description:
-      'Send meshes from Blender into Roblox Studio as MeshParts (geometry, UVs, vertex colors, material colors and base-color textures). Re-sending an object replaces its previous import. Meshes are live previews until roblox_publish_assets is run; they also work in Studio playtests (roblox_play) without publishing, because the bridge caches them and rebuilds them inside Play. Only a published game needs roblox_publish_assets.',
+      'Send meshes from Blender into Roblox Studio as MeshParts (geometry, UVs, vertex colors, material colors and base-color textures). ' +
+      'Plain: objects (or the Blender selection) become MeshParts in Workspace."Blender Imports"; sending one again replaces it. ' +
+      'model: put the import into one Model with that name (an animal, a prop). A model with an armature or animated objects becomes a rig: Motor6D joints (a mesh deformed by bones is split into one rigid piece per bone), an AnimationController with an Animator, and each Blender action (walk, jump, idle...) as a Roblox animation in Model.Animations: play it with model.AnimationController.Animator:LoadAnimation(model.Animations.Walk):Play(). ' +
+      'MANY AT ONCE: models [{name, objects | collection | file, height}], or folder (every .fbx .glb .gltf .obj .stl .ply .blend file in it becomes one model), or all_collections (each collection of the open Blender file becomes one model). Models of a batch are placed side by side on the ground; one that fails does not stop the others. Files are read by a separate hidden Blender, never your open scene. ' +
+      'Meshes and animations are live previews until roblox_publish_assets is run; they also work in Studio playtests without publishing. Only a published game needs roblox_publish_assets.',
     inputSchema: {
       type: 'object',
       properties: {
         objects: { type: 'array', items: { type: 'string' }, description: 'Blender object names. Default: the current Blender selection.' },
+        collection: { type: 'string', description: 'A Blender collection to send (instead of objects).' },
+        model: { type: 'string', description: 'Put everything into one Model with this name (and rig it when it has an armature or animation).' },
+        models: {
+          type: 'array',
+          description: 'Many models at once: each item becomes one Model.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              objects: { type: 'array', items: { type: 'string' } },
+              collection: { type: 'string' },
+              file: { type: 'string', description: 'Absolute path of a model file (.fbx .glb .gltf .obj .stl .ply .blend).' },
+              height: { type: 'number', description: 'Scale it to this height in studs.' },
+            },
+          },
+        },
+        folder: { type: 'string', description: 'Absolute path of a folder: every model file in it becomes one Model (named after the file).' },
+        all_collections: { type: 'boolean', description: 'Each collection of the open Blender file becomes one Model.' },
+        height: { type: 'number', description: 'Scale each model to this height in studs (e.g. 4). Default: keep Blender units (studs per unit from scale).' },
+        animations: { type: 'boolean', description: 'Bring the rig and animations (default true).' },
+        clips: {
+          type: 'array',
+          description: 'Pick or name animations instead of taking every action: [{name, action, start, end, loop}]. start/end are frames.',
+          items: { type: 'object', properties: { name: { type: 'string' }, action: { type: 'string' }, start: { type: 'number' }, end: { type: 'number' }, loop: { type: 'boolean' } } },
+        },
+        layout: { type: 'string', enum: ['row', 'none'], description: 'Many models: place them side by side (row, default) or where they are in Blender (none).' },
         parent_path: { type: 'string', description: 'Roblox parent path. Default Workspace."Blender Imports".' },
         texture_size: { type: 'number', description: 'Max texture size in pixels (64-1024, default 512).' },
         scale: { type: 'number', description: 'Studs per Blender unit (default from the add-on settings, normally 1).' },
       },
     },
     run: async (a) => {
-      const exp = await cmd('blender', 'export_meshes', { objects: a.objects, texture_size: a.texture_size, scale: a.scale }, 180000);
-      if (!list(exp.meshes).length) throw new ToolError('Blender exported no meshes. ' + list(exp.warnings).join(' '));
-      // cached on disk so Studio can rebuild the previews inside playtests and after reopening the place
-      const textureCache = play.cacheMeshes(exp);
-      const imp = await cmd('roblox', 'import_meshes', { meshes: exp.meshes, textures: exp.textures, texture_cache: textureCache, parent_path: a.parent_path, source: 'blender' }, 300000);
-      const lines = [`Imported ${list(imp.created).length} MeshPart(s) into Roblox:`, ...list(imp.created).map((p) => '  ' + p)];
-      const warnings = [...list(exp.warnings), ...list(imp.warnings)];
-      if (warnings.length) lines.push('Warnings:', ...warnings.map((w) => '  ' + w));
+      const many = a.models || a.folder || a.all_collections;
+      if (!many && !a.model && !a.collection) {
+        // plain import, as before: each object becomes a MeshPart (or a Model of its pieces)
+        const exp = await cmd('blender', 'export_meshes', { objects: a.objects, texture_size: a.texture_size, scale: a.scale }, 180000);
+        if (!list(exp.meshes).length) throw new ToolError('Blender exported no meshes. ' + list(exp.warnings).join(' '));
+        // cached on disk so Studio can rebuild the previews inside playtests and after reopening the place
+        const textureCache = play.cacheMeshes(exp);
+        const imp = await cmd('roblox', 'import_meshes', { meshes: exp.meshes, textures: exp.textures, texture_cache: textureCache, parent_path: a.parent_path, source: 'blender' }, 300000);
+        const lines = [`Imported ${list(imp.created).length} MeshPart(s) into Roblox:`, ...list(imp.created).map((p) => '  ' + p)];
+        const warnings = [...list(exp.warnings), ...list(imp.warnings)];
+        if (warnings.length) lines.push('Warnings:', ...warnings.map((w) => '  ' + w));
+        return lines.join('\n');
+      }
+
+      // the models to make
+      let items = [];
+      if (Array.isArray(a.models) && a.models.length) {
+        items = a.models.map((m, i) => ({ ...m, name: String(m.name || (m.file ? path.basename(m.file).replace(/\.[^.]+$/, '') : m.collection || `Model${i + 1}`)) }));
+        for (const it of items) if (it.file && !path.isAbsolute(String(it.file))) throw new ToolError(`file must be an absolute path: ${it.file}`);
+      } else if (a.folder) {
+        if (!path.isAbsolute(String(a.folder)) || !fs.existsSync(a.folder)) throw new ToolError('folder must be the absolute path of an existing folder.');
+        items = jobs.modelFiles(a.folder).map((f) => ({ name: path.basename(f).replace(/\.[^.]+$/, ''), file: f }));
+        if (!items.length) throw new ToolError(`No model files (${jobs.MODEL_EXTS.join(' ')}) in ${a.folder}.`);
+      } else if (a.all_collections) {
+        const cols = await cmd('blender', 'list_collections', {}, 60000);
+        items = list(cols.collections).map((c) => ({ name: c.name, collection: c.name }));
+        if (!items.length) throw new ToolError('The open Blender file has no collections with meshes.');
+      } else {
+        items = [{ name: String(a.model || a.collection), objects: a.objects, collection: a.collection }];
+      }
+      const names = new Set();
+      for (const it of items) {
+        let n = it.name.replace(/[^\w .-]/g, '_').slice(0, 60) || 'Model';
+        for (let k = 2; names.has(n); k++) n = `${it.name.slice(0, 55)}_${k}`;
+        names.add(n);
+        it.name = n;
+      }
+      const common = { height: a.height, scale: a.scale, texture_size: a.texture_size, animations: a.animations, clips: a.clips };
+      const pick = (it) => {
+        const o = {};
+        for (const [k, v] of Object.entries({ ...common, height: it.height != null ? it.height : common.height })) if (v != null) o[k] = v;
+        return o;
+      };
+
+      // files: one hidden Blender reads them all
+      const fromFiles = new Map();
+      const fileItems = items.filter((it) => it.file);
+      if (fileItems.length) {
+        const r = await jobs.runJob({ task: 'models', items: fileItems.map((it) => ({ name: it.name, file: it.file, collection: it.collection, ...pick(it) })) }, { timeoutMs: Math.max(10, fileItems.length * 3) * 60000 });
+        for (const x of list(r.items)) fromFiles.set(x.name, x);
+      }
+
+      const rows = [];
+      let cursor = 0;
+      const row = items.length > 1 && a.layout !== 'none';
+      for (const it of items) {
+        try {
+          let exp;
+          if (it.file) {
+            const x = fromFiles.get(it.name);
+            if (!x) throw new Error('the hidden Blender gave no result for it');
+            if (!x.ok) throw new Error(x.error);
+            exp = x.data;
+          } else {
+            exp = await cmd('blender', 'export_model', { objects: it.objects, collection: it.collection, ...pick(it) }, 300000);
+          }
+          if (!list(exp.meshes).length) throw new Error('no meshes. ' + list(exp.warnings).join(' '));
+          const textureCache = play.cacheMeshes(exp);
+          const clips = list(exp.clips);
+          const rig = a.animations !== false && clips.length ? { joints: exp.joints, clips } : null;
+          const imp = await cmd(
+            'roblox',
+            'import_meshes',
+            { meshes: exp.meshes, textures: exp.textures, texture_cache: textureCache, parent_path: a.parent_path, source: 'blender', model: it.name, rig, layout: row ? { x: cursor, z: 0, ground: 0, gap: 4 } : undefined },
+            300000
+          );
+          if (imp.layout) cursor = imp.layout.next_x;
+          const size = list(imp.size).map((v) => Math.round(v * 10) / 10).join('×');
+          const what = imp.rig ? `rigged: ${imp.rig.joints} joint(s), animations ${list(imp.rig.clips).join(', ') || 'none'}` : `${list(exp.meshes).length} mesh piece(s)`;
+          rows.push({ ok: true, text: `✓ ${it.name}: ${list(imp.created)[0] || ''} (${size} studs, ${what})`, warnings: [...list(exp.warnings), ...list(imp.warnings)] });
+        } catch (e) {
+          rows.push({ ok: false, text: `✗ ${it.name}: ${e.message}` });
+        }
+      }
+      const ok = rows.filter((r) => r.ok).length;
+      const lines = [`Made ${ok} of ${items.length} model(s) in Roblox${row ? ', side by side' : ''}:`, ...rows.map((r) => '  ' + r.text)];
+      const warns = rows.flatMap((r) => (r.warnings || []).map((w) => `  ${r.text.split(':')[0].slice(2)}: ${w}`));
+      if (warns.length) lines.push('Warnings:', ...warns.slice(0, 30));
+      if (rows.some((r) => /animations [^n]/.test(r.text)))
+        lines.push('Play one: model.AnimationController.Animator:LoadAnimation(model.Animations.Walk):Play(). They play in Studio and playtests now; publish them (roblox_publish_assets) for the published game.');
+      if (!ok) throw new ToolError(lines.join('\n'));
       return lines.join('\n');
     },
   },
@@ -810,6 +959,118 @@ const TOOLS = [
       const lines = [`Sent ${list(exp.parts).length} part(s) to Blender; created ${imp.created} object(s), updated ${imp.updated}.`];
       if (list(imp.warnings).length) lines.push(...imp.warnings);
       return lines.join('\n');
+    },
+  },
+  {
+    name: 'make_icons',
+    description:
+      'Make a game\'s icons and thumbnails in the sizes Roblox wants, from a 3D model or a picture: experience icon 512×512, thumbnail 1920×1080, game pass and badge icons 512×512 (kept inside the circle Roblox shows), developer product icon 512×512, in-game UI icon 256×256 (transparent). ' +
+      'A model (from Roblox Studio, from Blender, or a model file) is rendered in a hidden Blender with studio lighting from a 3/4 view, then put on a background with a soft shadow. A picture (a file, or a Figma frame) is fitted into each size. ' +
+      'Saves PNG files (default in RobloxStudioBridge\\icons\\<name>) and shows them. Uploading them is up to the user (Creator Dashboard), nothing is published.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        roblox_path: { type: 'string', description: 'A model or part in Studio, e.g. Workspace.Animals.Chicken.' },
+        blender_objects: { type: 'array', items: { type: 'string' }, description: 'Objects in Blender (default with no other source: the Blender selection).' },
+        blender_collection: { type: 'string', description: 'A Blender collection.' },
+        frame: { type: 'number', description: 'Blender: the animation frame to pose the model at.' },
+        file: { type: 'string', description: 'Absolute path of a model file (.fbx .glb .gltf .obj .blend ...) or a picture (.png .jpg .webp ...).' },
+        figma_url: { type: 'string', description: 'A Figma link to a frame to use as the picture.' },
+        figma_frame: { type: 'string', description: 'A top-level Figma frame by name (in the file open in Figma or used last).' },
+        kinds: {
+          type: 'array',
+          description: 'What to make (default game_icon, thumbnail, game_pass, badge): game_icon, thumbnail, game_pass, badge, product, ui_icon, or {name, width, height, margin}.',
+          items: {},
+        },
+        background: { description: '"transparent", a color "#RRGGBB", or two colors ["#top", "#bottom"] for a gradient. Default a blue gradient (UI icons: transparent).' },
+        angle: { description: 'Model view: three_quarter (default), front, side, top, back, or {yaw, pitch} in degrees.' },
+        shadow: { type: 'boolean', description: 'Soft shadow under the model (default true).' },
+        name: { type: 'string', description: 'File name start and folder name (default from the source).' },
+        out_folder: { type: 'string', description: 'Absolute folder for the files (default RobloxStudioBridge\\icons\\<name>).' },
+      },
+    },
+    run: async (a) => {
+      const kinds = (() => {
+        try {
+          return icons.kindsFrom(a.kinds);
+        } catch (e) {
+          throw new ToolError(e.message);
+        }
+      })();
+      if (a.background != null && a.background !== 'transparent') {
+        try {
+          (Array.isArray(a.background) ? a.background : [a.background]).forEach(icons.parseColor);
+        } catch (e) {
+          throw new ToolError(e.message);
+        }
+      }
+      if (a.file && !path.isAbsolute(String(a.file))) throw new ToolError('file must be an absolute path.');
+      if (a.out_folder && !path.isAbsolute(String(a.out_folder))) throw new ToolError('out_folder must be an absolute path.');
+      const isPicture = a.file && /\.(png|jpe?g|webp|bmp|tga|tiff?|exr|hdr)$/i.test(a.file);
+      let baseName = a.name || (a.roblox_path && String(a.roblox_path).split('.').pop().replace(/"/g, '')) || (a.file && path.basename(a.file).replace(/\.[^.]+$/, '')) || a.blender_collection || (a.blender_objects && a.blender_objects[0]) || a.figma_frame || 'icon';
+      baseName = String(baseName).replace(/[^\w .-]/g, '_').trim().slice(0, 60) || 'icon';
+      const outDir = a.out_folder || path.join(HOME_DIR, 'icons', baseName);
+      const notes = [];
+
+      let image = null;
+      let renders = null;
+      let tempBlend = null;
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rsb-icons-'));
+      try {
+        if (a.figma_url || a.figma_frame) {
+          const content = await runTool('figma_screenshot', { url: a.figma_url, frame: a.figma_frame, scale: 2 });
+          const imgPart = list(content).find((c) => c.type === 'image');
+          if (!imgPart) throw new ToolError('Figma gave no picture.');
+          image = decodePng(Buffer.from(imgPart.data, 'base64'));
+        } else if (isPicture) {
+          if (!fs.existsSync(a.file)) throw new ToolError(`No file ${a.file}`);
+          let png = a.file;
+          if (!/\.png$/i.test(a.file)) {
+            png = path.join(tmp, 'picture.png');
+            await jobs.runJob({ task: 'convert', file: a.file, out: png }, { timeoutMs: 120000 });
+          }
+          image = decodePng(fs.readFileSync(png));
+        } else {
+          // a 3D model: render each size on a transparent background
+          let source;
+          if (a.roblox_path) {
+            const exp = await cmd('roblox', 'export_parts', { paths: [a.roblox_path] }, 120000);
+            if (!list(exp.parts).length) throw new ToolError(`Nothing to render at ${a.roblox_path}.`);
+            source = { parts: exp.parts };
+            if (list(exp.notes).length) notes.push(...exp.notes);
+          } else if (a.file) {
+            if (!fs.existsSync(a.file)) throw new ToolError(`No file ${a.file}`);
+            source = { file: a.file };
+          } else {
+            const copy = await cmd('blender', 'save_objects_copy', { objects: a.blender_objects, collection: a.blender_collection }, 120000);
+            tempBlend = copy.file;
+            source = { blend: copy.file, objects: copy.objects, frame: a.frame != null ? a.frame : copy.frame };
+          }
+          const outputs = kinds.map((k) => ({ file: path.join(tmp, `${k.name}.png`), width: k.w, height: k.h, margin: k.margin }));
+          const r = await jobs.runJob({ task: 'render', source, angle: a.angle, outputs }, { timeoutMs: 10 * 60000 });
+          renders = Object.fromEntries(kinds.map((k, i) => [k.name, outputs[i].file]));
+          notes.push(...list(r.warnings));
+        }
+        const done = icons.finish({ kinds, renders, image, outDir, baseName, background: a.background, shadow: a.shadow !== false });
+        const lines = [`Made ${done.files.length} picture(s) in ${outDir}:`];
+        for (const f of done.files) lines.push(`  ${path.basename(f.file)}  ${f.width}×${f.height}  ${f.label}`);
+        if (done.files.some((f) => f.circle)) lines.push('Game pass and badge icons are shown in a circle on Roblox: the subject is kept inside it.');
+        lines.push('Upload them on the Creator Dashboard (experience > Places > Icon / Thumbnails, Monetization > Passes, Badges).');
+        if (notes.length) lines.push('Notes:', ...notes.map((n) => '  ' + n));
+        return [
+          { type: 'image', data: done.sheet.toString('base64'), mimeType: 'image/png' },
+          { type: 'text', text: lines.join('\n') },
+        ];
+      } finally {
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {}
+        if (tempBlend) {
+          try {
+            fs.rmSync(tempBlend, { force: true });
+          } catch {}
+        }
+      }
     },
   },
   {
@@ -960,6 +1221,10 @@ const TOOLS = [
 ];
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+// one tool using another (make_icons uses figma_screenshot)
+function runTool(name, args) {
+  return TOOL_MAP.get(name).run(args);
+}
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');

@@ -10,7 +10,7 @@ const crypto = require('crypto');
 
 const path = require('path');
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 // Client names: "roblox", "blender", "figma", "ai", and in a Studio playtest "roblox-server" / "roblox-client-<player>".
 const CLIENT_NAME_RE = /^[a-z0-9_-]{1,64}$/i;
 const NO_SID = '(none)'; // a client that said goodbye without a session id
@@ -41,10 +41,15 @@ function areaPath(filesDir, area, rel) {
   return full === base || full.startsWith(base + path.sep) ? full : null;
 }
 
-function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {}, launchers = {}, graceMs = DEFAULT_GRACE_MS, onShutdown = () => {}, filesDir = null } = {}) {
+function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {}, launchers = {}, graceMs = DEFAULT_GRACE_MS, onShutdown = () => {}, filesDir = null, setupRun = null } = {}) {
   const clients = new Map();
   const pending = new Map();
   const startedAt = Date.now();
+  let lastPlaceCheck = null; // the newest place check from Studio's plugin (bridge/place-check.js)
+  let updateInfo = null; // a newer version on GitHub (bridge/update.js), set by the hub's daily check
+  let setupPage = null; // the setup check page (bridge/setup-page.js), made the first time it is opened
+  const getSetupPage = () =>
+    setupPage || (setupPage = require('./setup-page').createSetupPage({ home: filesDir, log, run: setupRun || undefined, getUpdate: () => updateInfo, version: VERSION }));
   const ONLINE_GRACE_MS = graceMs;
 
   function client(name) {
@@ -175,7 +180,17 @@ function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {},
     }
     const background = {};
     for (const [name, l] of Object.entries(launchers)) background[name] = l.info();
-    return { ok: true, app: 'robloxstudio-bridge', version: VERSION, port, uptime_s: Math.round((Date.now() - startedAt) / 1000), clients: out, background };
+    return {
+      ok: true,
+      app: 'robloxstudio-bridge',
+      version: VERSION,
+      port,
+      uptime_s: Math.round((Date.now() - startedAt) / 1000),
+      clients: out,
+      background,
+      place_check: lastPlaceCheck,
+      update: updateInfo,
+    };
   }
 
   // Report connect/disconnect transitions, and start hidden apps when they are wanted.
@@ -200,14 +215,16 @@ function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {},
   async function handle(req, res) {
     const origin = req.headers.origin;
     let restricted = false;
-    if (origin !== undefined) {
+    // the setup page's own buttons (plain forms on http://localhost:PORT/setup)
+    const selfForm = origin !== undefined && origin === `http://${String(req.headers.host || '').toLowerCase()}` && req.method === 'POST' && /^\/setup\/[a-z]+$/.test(String(req.url).split('?')[0]);
+    if (origin !== undefined && !selfForm) {
       if (origin === 'null' || /^https:\/\/([a-z0-9-]+\.)*figma\.com$/i.test(origin)) restricted = true;
       else {
         log(`rejected request from origin ${origin}`);
         return sendJson(res, 403, { ok: false, error: 'origin not allowed' });
       }
     }
-    setCors(res, origin);
+    if (!selfForm) setCors(res, origin);
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       return res.end();
@@ -221,6 +238,19 @@ function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {},
     const route = `${req.method} ${url.pathname}`;
 
     if (route === 'GET /' && !origin && /text\/html/.test(String(req.headers.accept || ''))) return sendHtml(res, statusPage(status()));
+    if (route === 'GET /setup' && !origin) return sendHtml(res, getSetupPage().page());
+    if (selfForm) {
+      let fields;
+      try {
+        fields = Object.fromEntries(new URLSearchParams((await readRaw(req, 64 * 1024)).toString('utf8')));
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: e.message });
+      }
+      const err = getSetupPage().post(url.pathname, fields);
+      if (err) return sendHtml(res, `<!DOCTYPE html><meta charset="utf-8"><title>Roblox Studio Bridge</title><body style="font:15px system-ui;margin:40px;background:#16171d;color:#e8e8ee">${escapeHtml(err)}. <a style="color:#7fb2ff" href="/setup">Back to the setup check</a></body>`);
+      res.writeHead(303, { Location: '/setup', 'Cache-Control': 'no-store' });
+      return res.end();
+    }
     if (route === 'GET /status' || route === 'GET /') return sendJson(res, 200, status());
 
     if (route === 'GET /poll') {
@@ -458,6 +488,22 @@ function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {},
       return sendJson(res, 200, { ok: true, delivered: online });
     }
 
+    // Studio's plugin checks the place when it opens (older copy, files on disk, settings). Never from a browser page.
+    if (route === 'POST /place/check') {
+      if (origin !== undefined) return sendJson(res, 403, { ok: false, error: 'not allowed' });
+      const r = require('./place-check').analyze(body, filesDir ? { home: filesDir } : {});
+      lastPlaceCheck = {
+        place: body.place || null,
+        place_id: body.place_id || 0,
+        time: Date.now(),
+        errors: r.errors,
+        warnings: r.warnings,
+        problems: r.problems.filter((p) => p.level !== 'info').slice(0, 8),
+      };
+      if (r.errors || r.warnings) log(`place check ${body.place || '?'}: ${r.errors} problem(s), ${r.warnings} warning(s)`);
+      return sendJson(res, 200, { ok: true, problems: r.problems, text: r.text, errors: r.errors, warnings: r.warnings });
+    }
+
     // For the RobloxStudioBridge control script only: never from a browser page (those always send an Origin header).
     if (route === 'POST /control') {
       if (origin !== undefined) return sendJson(res, 403, { ok: false, error: 'not allowed' });
@@ -509,6 +555,9 @@ function createBridge({ port = DEFAULT_PORT, host = '127.0.0.1', log = () => {},
   return {
     server,
     status,
+    setUpdate: (info) => {
+      updateInfo = info || null;
+    },
     listen: () =>
       new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -560,12 +609,26 @@ function sendJson(res, code, obj) {
 
 function sendHtml(res, html) {
   if (res.writableEnded || res.destroyed) return;
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    'X-Frame-Options': 'DENY',
+    // not "no-referrer": with it, browsers send "Origin: null" with the setup page's forms, and the hub needs its own origin
+    'Referrer-Policy': 'same-origin',
+  });
   res.end(html);
 }
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+}
+
+// The newest place check from Studio (an older copy of the place, scripts missing vs. the files on disk, settings).
+function placeCheckHtml(pc) {
+  if (!pc || !(pc.errors || pc.warnings)) return '';
+  const items = (pc.problems || []).map((p) => `<li class="${p.level === 'error' ? 'bad' : 'warn'}">${escapeHtml(p.text)}</li>`).join('');
+  return `<p class="box" style="margin-top:16px">Place check of <b>${escapeHtml(pc.place || 'the open place')}</b> (${new Date(pc.time).toLocaleTimeString()}): ${pc.errors} problem(s), ${pc.warnings} warning(s)<ul>${items}</ul></p>`;
 }
 
 // A plain status page for people: open http://localhost:38741 in a browser. Refreshes itself every 3 seconds.
@@ -610,10 +673,30 @@ function statusPage(s) {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Roblox Studio Bridge</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;margin:40px;background:#16171d;color:#e8e8ee}h1{font-size:20px;margin:0 0 4px}
 p{color:#9a9cab;margin:0 0 20px}table{border-collapse:collapse}td{padding:8px 14px;border-bottom:1px solid #2a2c36}
-.on{color:#3ddc84}.rd{color:#e8b84a}.off{color:#6b6e80}.d{color:#9a9cab;font-size:13px}</style></head><body>
+.on{color:#3ddc84}.rd{color:#e8b84a}.off{color:#6b6e80}.d{color:#9a9cab;font-size:13px}a{color:#7fb2ff}.box{background:#1e2029;border:1px solid #2a2c36;border-radius:8px;padding:10px 14px;color:#e8e8ee}
+.bad{color:#ff6b6b}.warn{color:#e8b84a}ul{margin:6px 0 0;padding-left:20px}</style></head><body>
 <h1>Roblox Studio Bridge ${escapeHtml(s.version)}</h1><p>Running on port ${s.port} · up ${Math.round(s.uptime_s / 60)} min</p>
-<table>${rows}</table>
-<p style="margin-top:16px">● connected now · ◐ ready: starts or works when needed · ○ needs you</p></body></html>`;
+${s.update ? `<p class="box">A new version is out: <b>${escapeHtml(s.update.latest)}</b> (you have ${escapeHtml(s.version)}). <a href="/setup">Update…</a></p>` : ''}<table>${rows}</table>
+${placeCheckHtml(s.place_check)}<p style="margin-top:16px">● connected now · ◐ ready: starts or works when needed · ○ needs you</p>
+<p><a href="/setup">Setup check: is every part installed? (with Fix buttons) →</a></p></body></html>`;
+}
+
+function readRaw(req, max) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > max) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readJson(req) {
@@ -702,7 +785,10 @@ if (require.main === module) {
   const bridge = createBridge({ port, log, launchers, onShutdown: stop, filesDir: require('./config').HOME_DIR });
   bridge
     .listen()
-    .then(() => log(`Roblox Studio Bridge ${VERSION} listening on http://127.0.0.1:${port}`))
+    .then(() => {
+      log(`Roblox Studio Bridge ${VERSION} listening on http://127.0.0.1:${port}`);
+      if (!argv.includes('--no-update-check')) require('./update').schedule((info) => bridge.setUpdate(info), { log });
+    })
     .catch((e) => {
       if (e.code === 'EADDRINUSE') {
         log(`Port ${port} is already in use - the Roblox Studio Bridge is probably already running.`);

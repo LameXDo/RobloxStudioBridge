@@ -26,6 +26,10 @@ const LEGACY = {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function openUrl(url) {
+  const opener = process.platform === 'win32' ? ['cmd.exe', ['/c', 'start', '""', url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+  spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+}
 const say = (...a) => console.log(...a);
 
 function request(method, p, body, timeoutMs = 3000) {
@@ -272,7 +276,10 @@ const HELP = `Roblox Studio Bridge ${VERSION}
   RobloxStudioBridge report [problem]    make a problem report to send to the developer (copied to the clipboard)
   RobloxStudioBridge ai                  add the MCP server to every AI tool found  (ai remove | ai check)
   RobloxStudioBridge figma-plugin        add the bridge plugin to Figma (figma-plugin restart: closes and reopens Figma)
-  RobloxStudioBridge uninstall           remove the bridge from Studio, Figma, the AI tools and Windows startup`;
+  RobloxStudioBridge uninstall           remove the bridge from Studio, Figma, the AI tools and Windows startup
+  RobloxStudioBridge update              get the newest version from GitHub (update check: only look; --yes: no question)
+  RobloxStudioBridge updates on|off      the daily check for a new version (default on; it only tells you)
+  RobloxStudioBridge setup-page          open the setup check page (every part with ✅/❌ and a Fix button)`;
 
 async function main(argv) {
   const [cmd = 'status', sub, extra] = argv;
@@ -301,8 +308,7 @@ async function main(argv) {
     }
     case 'open': {
       await startHub();
-      const opener = process.platform === 'win32' ? ['cmd.exe', ['/c', 'start', '""', STATUS_URL]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [STATUS_URL]];
-      spawn(opener[0], opener[1], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      openUrl(STATUS_URL);
       say(`Opened ${STATUS_URL}`);
       return 0;
     }
@@ -494,6 +500,60 @@ async function main(argv) {
       };
       say(msg[r.status] || `Could not add the plugin: ${r.detail || r.status}`);
       return r.status === 'error' || r.status === 'figma-open' ? 1 : 0;
+    }
+    case 'update': {
+      const up = require('./update');
+      say('Looking for a new version on GitHub...');
+      const info = await up.check();
+      if (!info.available) {
+        say(`You have the newest version (${info.current}${up.compare(info.current, info.latest) > 0 ? `; GitHub has ${info.latest}` : ''}).`);
+        return 0;
+      }
+      say(`Roblox Studio Bridge ${info.latest} is out (you have ${info.current}). ${info.page}`);
+      if (info.notes) say(info.notes.split(/\r?\n/).slice(0, 15).map((l) => '  ' + l).join('\n'));
+      if (sub === 'check') return 0;
+      if (!argv.includes('--yes') && !argv.includes('-y')) {
+        if (!process.stdin.isTTY) {
+          say('Run "RobloxStudioBridge update --yes" to install it.');
+          return 0;
+        }
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const a = await new Promise((r) => rl.question(`Update to ${info.latest} now? [Y/n] `, r));
+        rl.close();
+        if (/^n/i.test(String(a).trim())) return 0;
+      }
+      let last = -1;
+      const r = await up.install({
+        info,
+        log: say,
+        onProgress: (got, total) => {
+          const pct = total ? Math.floor((got / total) * 10) * 10 : -1;
+          if (pct >= 0 && pct !== last) {
+            last = pct;
+            say(`  ${pct}%`);
+          }
+        },
+      });
+      say(r.output ? r.output.trim().split(/\r?\n/).slice(-20).join('\n') : '');
+      say(`Updated to ${r.latest}. Reopen your place in Roblox Studio (and restart your AI app) to load the new version.`);
+      return 0;
+    }
+    case 'updates': {
+      if (sub !== 'on' && sub !== 'off') {
+        say(`The daily update check is ${(loadConfig().updates || 'notify') === 'off' ? 'off' : 'on'}. Change it: RobloxStudioBridge updates on|off`);
+        return 0;
+      }
+      updateConfig((c) => {
+        c.updates = sub === 'off' ? 'off' : 'notify';
+      });
+      say(sub === 'off' ? 'The bridge no longer looks for new versions. Look yourself any time: RobloxStudioBridge update check' : 'The bridge looks for a new version once a day and tells you (it never installs by itself).');
+      return 0;
+    }
+    case 'setup-page': {
+      await startHub();
+      openUrl(`${STATUS_URL}/setup`);
+      say(`Opened ${STATUS_URL}/setup`);
+      return 0;
     }
     case 'help':
     case '--help':

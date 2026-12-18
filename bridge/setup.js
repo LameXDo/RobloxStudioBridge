@@ -30,6 +30,7 @@ const COPY_DIRS = ['bridge', 'roblox', 'blender', 'figma'];
 const COPY_FILES = ['README.md', 'package.json', 'RobloxStudioBridge.cmd', 'start-bridge.cmd', 'setup.cmd', 'setup.ps1', 'install.ps1', 'uninstall.cmd', 'LICENSE'];
 const WIN = process.platform === 'win32';
 const SKIPPABLE = ['studio', 'blender', 'figma', 'ai', 'autostart', 'path'];
+const ONLY_PARTS = ['studio', 'blender', 'figma', 'ai', 'background'];
 
 // ---------------- output ----------------
 const color = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -84,9 +85,17 @@ function parseArgs(argv) {
     else if (a === '--restart-figma') o.restartFigma = true;
     else if (a === '--uninstall') o.uninstall = true;
     else if (a === '--report') o.report = true;
+    else if (a === '--json') o.json = true;
     else if (a === '--no-autostart') o.skip.add('autostart');
     else if (a === '--no-path') o.skip.add('path');
     else if (a === '--no-apps') ['studio', 'blender', 'figma'].forEach((x) => o.skip.add(`install-${x}`));
+    else if (a.startsWith('--only')) {
+      // one part only (the setup page's Fix buttons): skip the others
+      const v = a.includes('=') ? a.split('=')[1] : argv[++i] || '';
+      const only = new Set(String(v).toLowerCase().split(/[,\s]+/).filter(Boolean));
+      for (const id of ONLY_PARTS) if (!only.has(id)) o.skip.add(id);
+      o.only = [...only];
+    }
     else if (a.startsWith('--skip')) {
       const v = a.includes('=') ? a.split('=')[1] : argv[++i] || '';
       for (const s of String(v).toLowerCase().split(/[,\s]+/).filter(Boolean)) o.skip.add(s);
@@ -474,6 +483,17 @@ async function runSetup(opts = {}) {
   return { steps, notes, failed, version: VERSION, dry };
 }
 
+// A check without any output (the status page's setup check).
+async function quietCheck() {
+  const was = QUIET;
+  QUIET = true;
+  try {
+    return await runSetup({ dryRun: true, skip: new Set() });
+  } finally {
+    QUIET = was;
+  }
+}
+
 // ---------------- reports ----------------
 async function makeReport({ problem, checks, copy = false } = {}) {
   if (!checks) {
@@ -561,6 +581,12 @@ async function main(argv = process.argv.slice(2)) {
   const opts = parseArgs(argv);
   try {
     if (opts.uninstall) return await uninstall(opts);
+    if (opts.json) {
+      // for the setup check page: one line of JSON, nothing else
+      const r = await quietCheck();
+      console.log('SETUP_CHECK ' + JSON.stringify({ version: r.version, steps: r.steps.map(({ id, title, status, detail }) => ({ id, title, status, detail })), notes: r.notes }));
+      return 0;
+    }
     if (opts.report) {
       out('Checking the setup and collecting recent errors and logs...');
       const r = await makeReport({ problem: opts.problem, copy: true });
@@ -582,6 +608,6 @@ async function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { runSetup, makeReport, finish, uninstall, main, parseArgs, SKIPPABLE };
+module.exports = { runSetup, quietCheck, makeReport, finish, uninstall, main, parseArgs, SKIPPABLE, ONLY_PARTS };
 
 if (require.main === module) main().then((code) => process.exit(code));

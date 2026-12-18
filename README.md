@@ -25,13 +25,14 @@ The setup does everything, and it is safe to run again any time to update or rep
 | Node.js | Uses yours (18 or newer). If there is none, it downloads a private copy for the bridge from nodejs.org (no admin needed, nothing else changes). |
 | Roblox Studio | Finds it, or installs it with Roblox's official installer. Installs the bridge plugin into Studio's Plugins folder. |
 | Blender | Finds it (3.6 or newer), or downloads the latest Blender from download.blender.org and installs it just for you (no admin needed, Start menu shortcut included). Installs and turns on the add-on. |
-| Figma | Finds the desktop app, or installs it. Adds the bridge plugin to Figma's development plugins, so nobody has to import it by hand. |
+| Figma | Finds the desktop app, or installs it. Adds the bridge plugin to Figma's development plugins, so nobody has to import it by hand (if Figma was open, it is added the next time the bridge opens Figma, or press Fix on the setup page). |
 | AI tools | Finds every AI tool on the PC and adds the `RobloxStudioBridge` MCP server to each one (list below). |
 | Background | Runs the bridge hidden at low priority, starts it when you sign in to Windows, and adds the `RobloxStudioBridge` command. |
 
 - It **asks before it downloads any app**. `setup.cmd --yes` installs whatever is missing without asking; `--skip blender,figma` leaves those out.
 - Downloads come only from the official sites. Blender and Node.js are checked against the SHA-256 checksums their sites publish; the Figma and Roblox Studio installers must carry a valid Windows signature from Figma or Roblox, or they are deleted without running.
 - `RobloxStudioBridge doctor` checks everything and says what is missing, without changing anything.
+- **Setup check page:** [http://localhost:38741/setup](http://localhost:38741/setup) (or `RobloxStudioBridge setup-page`) shows every part with ✅ / ❌ and a **Fix** button for each one that is missing or broken.
 - After installing an app for the first time, sign in to it once (Roblox Studio, Figma). Then start a new chat in your AI tool to load the tools.
 
 ### AI tools it connects
@@ -65,11 +66,19 @@ Every error is caught and turned into a **problem report** you can send to the d
 
 Reports leave out your user name, home folder, Roblox player name, e-mail addresses and tokens. Look a report over before you send it.
 
+## Updates
+
+Once a day the bridge asks GitHub whether a newer version is out. It only tells you: on the status page, in `bridge_status` (so your AI can mention it), and with `RobloxStudioBridge update check`. It never installs anything by itself.
+
+- **Update:** `RobloxStudioBridge update`, the **Update** button on the status page, or ask your AI (`bridge_update`). It downloads the new version from GitHub and runs its setup without installing any app. Then reopen your place in Studio and restart your AI app.
+- The check sends nothing about you (the same request as opening the GitHub page). Turn it off with `RobloxStudioBridge updates off`.
+
 ## What it does
 
 | From → To | How |
 |---|---|
-| Blender → Roblox | Meshes become MeshParts with UVs, vertex colors, material colors and base-color textures. Re-sending an object replaces it. |
+| Blender → Roblox | Meshes become MeshParts with UVs, vertex colors, material colors and base-color textures. Re-sending an object replaces it. A model with an armature becomes a **rig with its animations** (walk, jump, idle...). **Many models at once**: a list, a folder of model files, or every collection. |
+| Icons | `make_icons` renders a model (from Studio, Blender or a file) or a picture into the experience icon, thumbnails, game pass, badge and product icons at Roblox's sizes. |
 | Roblox → Blender | Parts (block, wedge, corner wedge, ball, cylinder, readable meshes) with colors, materials and transforms. |
 | Figma → Roblox | Frames become a ScreenGui: Frames, TextLabels, buttons (layers named "button"/"btn"), corners, strokes, gradients, images and icons. Scale (responsive) or Offset (pixels). |
 | AI → all | MCP tools: see and drive Studio, run Python in Blender, read/screenshot Figma and Blender, create Figma layers, and move content between apps. |
@@ -105,6 +114,9 @@ RobloxStudioBridge figma-app off       only use the plugin when you start it you
 RobloxStudioBridge figma-app idle <min> minutes before a Figma window the bridge opened is closed again
 RobloxStudioBridge figma-app start [link]  start the plugin now (optionally in the file of a Figma link)
 RobloxStudioBridge logs                latest log lines
+RobloxStudioBridge setup-page          the setup check page (✅/❌ for every part, with Fix buttons)
+RobloxStudioBridge update              get the newest version from GitHub (update check: only look)
+RobloxStudioBridge updates on|off      the daily look for a new version (it only tells you)
 RobloxStudioBridge uninstall           remove it from Studio, Figma, the AI tools and Windows startup (or double-click uninstall.cmd)
 ```
 
@@ -121,7 +133,7 @@ Settings live in `%USERPROFILE%\RobloxStudioBridge\config.json`.
 
 - **Roblox Studio**: `roblox_screenshot` (see Studio, optionally framing a model), `roblox_studio_state`, `roblox_run_luau`, `roblox_get_tree`, `roblox_search`, `roblox_inspect`, `roblox_get_selection`, `roblox_select`, `roblox_script_search`, `roblox_script_read`, `roblox_script_grep`, `roblox_script_edit`, `roblox_console`, `roblox_search_assets`, `roblox_insert_asset`, `roblox_undo`, `roblox_publish_assets`. `roblox_run_luau`, `roblox_get_tree`, `roblox_search`, `roblox_inspect` and `roblox_console` take `target`: `edit` (default), `server`, `client` or a player's name during a playtest.
 - **Playtesting** (Studio runs the playtest in the background; nothing needs clicking):
-  - `roblox_play`: play / run / multiplayer (several players, each in its own Studio window) / add_players / pause / stop / status. Server and every player's client get their own agent.
+  - `roblox_play`: play / run / multiplayer (several players, each in its own Studio window) / add_players / pause / stop / status. Server and every player's client get their own agent. When Studio still thinks a playtest is running although none is ("already running"), it notices and clears that by itself.
   - `roblox_device`: Studio's device emulator (phone, tablet, desktop, console, PS5, VR, or any device by name; `list`), orientation, and what the player's screen really is.
   - `roblox_play_screenshot`: what a player sees, at the emulated device's real size, with a report of the game's UI covering Roblox's own buttons (jump, thumbstick, top bar, chat).
   - `roblox_ui_click`: tap or click a button by its text or path, as a real player would. Reports when another element takes the tap (and from which side), and when an invisible hit-area button takes it on purpose.
@@ -131,9 +143,14 @@ Settings live in `%USERPROFILE%\RobloxStudioBridge\config.json`.
 - **Checkpoints and files**:
   - `roblox_checkpoint`: save the whole place (or chosen models/scripts), list, restore the place or a single model/script, delete. Restoring makes a backup checkpoint first. Stored under `checkpoints\`.
   - `roblox_sync`: sync script files into Studio (`to_studio`) or out of it (`from_studio`). Uses Rojo's layout (`default.project.json`, `.server.luau`, `.client.luau`, `init.luau`) without needing Rojo. Scripts open in Studio's editor are updated too. Takes a checkpoint first, offers `dry_run`, and `delete_missing` removes only scripts this sync made.
-- **Blender**: `blender_run_python`, `blender_get_scene`, `blender_screenshot`, `blender_to_roblox`, `roblox_to_blender`
+- **Before you publish**: `roblox_place_check` checks the open place: is it an **older copy** than one opened before (scripts missing or back to older text, a lower place version)? Are scripts in your project folder (the one `roblox_sync` used) missing or different in Studio ("your place is missing 6 scripts")? Does the game use things that need a setting, such as EditableImage / EditableMesh (needs **Allow Mesh / Image APIs**, which no API can read, so it reminds you), web requests with HTTP off, or loadstring? Are Blender meshes, Figma images or animations still unpublished previews? Studio's plugin also runs it by itself when a place opens and every 10 minutes, and warns in the Output and the bridge panel.
+- **Blender**: `blender_run_python`, `blender_get_scene`, `blender_screenshot`, `roblox_to_blender`, and `blender_to_roblox`:
+  - `model: "Chicken"` puts the import into one Model. With an armature (or animated objects) it becomes a rig: Motor6D joints (a mesh deformed by bones is split into one rigid piece per bone), an AnimationController with an Animator, and every Blender action (Walk, Jump, Idle...) as an Animation in `Model.Animations`. Play one with `model.AnimationController.Animator:LoadAnimation(model.Animations.Walk):Play()`. Walk/run/idle loop; names decide the priority (Idle, Movement, Action). `clips` picks or renames actions and frame ranges, `height` scales the model to a size in studs.
+  - **Many at once**: `models: [{name, objects | collection | file}]`, `folder` (every .fbx .glb .gltf .obj .stl .ply .blend in it), or `all_collections`. They are placed side by side; one that fails does not stop the rest. Files are read by a separate hidden Blender, never your open scene.
+  - Animations play in Studio and in playtests right away (registered for this Studio session); `roblox_publish_assets` uploads them for the published game.
+- **Icons**: `make_icons`: a model in Studio (`roblox_path`), in Blender, a model file, a picture or a Figma frame, rendered in a hidden Blender with studio lighting and made into PNGs at Roblox's sizes: experience icon 512×512, thumbnail 1920×1080, game pass and badge icons 512×512 (kept inside the circle Roblox shows), developer product 512×512, UI icon 256×256 transparent, or any size. Background: transparent, a color or a gradient. Saved in `icons\<name>\`; nothing is uploaded.
 - **Figma**: `figma_list_frames`, `figma_get_selection`, `figma_screenshot`, `figma_to_roblox` (all take a Figma link as `url`; `figma_to_roblox` can keep every image layer separate, each with its own image and Figma layer id, and `publish` them), `figma_create`, `roblox_ui_to_figma` (a Roblox ScreenGui back into Figma as editable layers: frames, text, images, gradients, strokes, corners), `roblox_compare_ui` (the Figma design next to the in-game UI at the same size, with a difference score and the places that differ most)
-- `bridge_status`, `bridge_report` (a problem report for the developer)
+- `bridge_status`, `bridge_report` (a problem report for the developer), `bridge_update` (look for a new version; installs it only when you say so)
 
 ### Blender meshes and Figma images in Play
 
@@ -153,6 +170,6 @@ Roblox's own Studio MCP (`Roblox_Studio`) is a different server, registered in b
 
 ## Development
 
-- `node tests/run-all.js` runs every offline test (setup, hub, CLI, Figma, Blender in the background, playtest tools). They work in temporary folders and never touch your real settings.
+- `node tests/run-all.js` runs every offline test (setup, hub, CLI, Figma, Blender in the background, playtest tools, place check, updates, setup page, icons, rigs and batch import when Blender is installed). They work in temporary folders and never touch your real settings.
 - `tests/live-roblox-tools.js` and `tests/live-suite.js` need Roblox Studio with a test place open (save any empty place as `tests/BridgeTest.rbxlx`).
 - `setup.cmd --check` from a clone shows what the setup would change on this PC.

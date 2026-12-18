@@ -19,7 +19,7 @@ local AssetService = game:GetService("AssetService")
 local CollectionService = game:GetService("CollectionService")
 local StarterGui = game:GetService("StarterGui")
 
-local VERSION = "1.4.0"
+local VERSION = "1.6.0"
 local TAG_LIVE = "RobloxStudioBridgeLive"
 local SID = HttpService:GenerateGUID(false)
 
@@ -455,6 +455,216 @@ local function createMeshPart(em)
 	return part
 end
 
+--------------------------------------------------------------------------------
+-- Rigs and animations from Blender: Motor6D joints, an AnimationController, and the animations as
+-- KeyframeSequences (inside Animation objects, so scripts can load them). Until they are published
+-- (roblox_publish_assets) their ids are temporary Studio ids: they play in Studio and in playtests only.
+--------------------------------------------------------------------------------
+
+local TEMP_ANIM_ATTR = "RobloxStudioBridgeTemporaryAnimation"
+local TEMP_ANIM_TAG = "RobloxStudioBridgeTempAnimation"
+
+local function registerClip(kfs)
+	local ok, id = pcall(function()
+		return game:GetService("AnimationClipProvider"):RegisterAnimationClip(kfs)
+	end)
+	if ok and id and id ~= "" then
+		return tostring(id)
+	end
+	local ok2, id2 = pcall(function()
+		return game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(kfs)
+	end)
+	if ok2 and id2 and id2 ~= "" then
+		return tostring(id2)
+	end
+	return nil, tostring(ok and "no id" or id)
+end
+
+-- Temporary animation ids exist only in the session that registered them: register them again where needed
+-- (a reopened place, each side of a playtest).
+local function reregisterAnimations()
+	local n, failed = 0, {}
+	for _, anim in ipairs(CollectionService:GetTagged(TEMP_ANIM_TAG)) do
+		local kfs = anim:IsA("Animation") and anim:FindFirstChildOfClass("KeyframeSequence")
+		if kfs and anim:GetAttribute(TEMP_ANIM_ATTR) then
+			local id, err = registerClip(kfs)
+			if id then
+				anim.AnimationId = id
+				n += 1
+			elseif #failed < 10 then
+				table.insert(failed, anim:GetFullName() .. ": " .. tostring(err))
+			end
+		end
+	end
+	return n, failed
+end
+
+local function buildRig(model, rig, warnings)
+	local joints = typeof(rig.joints) == "table" and rig.joints or {}
+	if #joints == 0 then
+		table.insert(warnings, "no joints to rig")
+		return nil
+	end
+	local parts = {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") then
+			table.insert(parts, d)
+		end
+	end
+	local bbCf = model:GetBoundingBox()
+	local root = Instance.new("Part")
+	root.Name = "HumanoidRootPart"
+	root.Size = Vector3.new(1, 1, 1)
+	root.Transparency = 1
+	root.CanCollide = false
+	root.Anchored = true
+	root.CFrame = CFrame.new(bbCf.Position)
+	root.Parent = model
+	model.PrimaryPart = root
+
+	local byJoint = {}
+	for _, p in ipairs(parts) do
+		local j = p:GetAttribute("RobloxStudioBridgeJoint")
+		if j then
+			byJoint[j] = byJoint[j] or {}
+			table.insert(byJoint[j], p)
+		end
+	end
+	-- each joint's part is named after the joint (the animations' poses find it by name); other pieces are welded to it
+	local used, poseName, jointPart, moved = { HumanoidRootPart = true }, {}, {}, {}
+	for _, j in ipairs(joints) do
+		local n = j.name == "HumanoidRootPart" and "HumanoidRootPart_Joint" or tostring(j.name)
+		poseName[j.name] = n
+		used[n] = true
+	end
+	local function uniqueName(n)
+		local name, i = n, 2
+		while used[name] do
+			name = n .. "_" .. i
+			i += 1
+		end
+		used[name] = true
+		return name
+	end
+	for _, j in ipairs(joints) do
+		local list = byJoint[j.name] or {}
+		local pivot = CFrame.new(j.pivot[1], j.pivot[2], j.pivot[3])
+		local main = list[1]
+		if not main then
+			main = Instance.new("Part")
+			main.Size = Vector3.new(0.2, 0.2, 0.2)
+			main.Transparency = 1
+			main.CanCollide = false
+			main.CFrame = pivot
+			main.Parent = model
+		end
+		main.Name = poseName[j.name]
+		jointPart[j.name] = main
+		table.insert(moved, main)
+		for i = 2, #list do
+			local piece = list[i]
+			piece.Name = uniqueName(piece.Name)
+			local w = Instance.new("WeldConstraint")
+			w.Part0 = main
+			w.Part1 = piece
+			w.Parent = piece
+			table.insert(moved, piece)
+		end
+	end
+	for _, j in ipairs(joints) do
+		local p0 = (j.parent and jointPart[j.parent]) or root
+		local p1 = jointPart[j.name]
+		local pivot = CFrame.new(j.pivot[1], j.pivot[2], j.pivot[3])
+		local m = Instance.new("Motor6D")
+		m.Name = poseName[j.name]
+		m.Part0 = p0
+		m.Part1 = p1
+		m.C0 = p0.CFrame:Inverse() * pivot
+		m.C1 = p1.CFrame:Inverse() * pivot
+		m.Parent = p0
+	end
+	for _, p in ipairs(moved) do
+		p.Anchored = false
+		p.Massless = true
+	end
+	local ac = model:FindFirstChildOfClass("AnimationController") or Instance.new("AnimationController")
+	ac.Parent = model
+	if not ac:FindFirstChildOfClass("Animator") then
+		Instance.new("Animator").Parent = ac
+	end
+
+	local clips = {}
+	if typeof(rig.clips) == "table" and #rig.clips > 0 then
+		local folder = Instance.new("Folder")
+		folder.Name = "Animations"
+		for _, c in ipairs(rig.clips) do
+			local kfs = Instance.new("KeyframeSequence")
+			kfs.Name = tostring(c.name)
+			kfs.Loop = c.loop == true
+			pcall(function()
+				kfs.Priority = Enum.AnimationPriority[c.priority or "Action"]
+			end)
+			for _, k in ipairs(c.keyframes or {}) do
+				local kf = Instance.new("Keyframe")
+				kf.Time = tonumber(k.t) or 0
+				local rootPose = Instance.new("Pose")
+				rootPose.Name = "HumanoidRootPart"
+				rootPose.Parent = kf
+				local poses = {}
+				for _, j in ipairs(joints) do
+					local v = typeof(k.poses) == "table" and k.poses[j.name]
+					local pose = Instance.new("Pose")
+					pose.Name = poseName[j.name]
+					pose.EasingStyle = Enum.PoseEasingStyle.Linear
+					if typeof(v) == "table" and #v == 12 then
+						pose.CFrame = CFrame.new(table.unpack(v))
+					end
+					pose.Parent = (j.parent and poses[j.parent]) or rootPose
+					poses[j.name] = pose
+				end
+				kf.Parent = kfs
+			end
+			local anim = Instance.new("Animation")
+			anim.Name = kfs.Name
+			kfs.Parent = anim
+			local id, err = registerClip(kfs)
+			if id then
+				anim.AnimationId = id
+			else
+				table.insert(warnings, ("animation %s: Studio did not register it (%s)"):format(kfs.Name, tostring(err)))
+			end
+			anim:SetAttribute(TEMP_ANIM_ATTR, true)
+			CollectionService:AddTag(anim, TEMP_ANIM_TAG)
+			anim.Parent = folder
+			table.insert(clips, ("%s (%.2f s%s)"):format(kfs.Name, tonumber(c.length) or 0, kfs.Loop and ", loops" or ""))
+		end
+		folder.Parent = model
+		-- also in the Animation Editor's saved animations for this rig, to edit or publish them there
+		pcall(function()
+			local ServerStorage = game:GetService("ServerStorage")
+			local saves = ServerStorage:FindFirstChild("RBX_ANIMSAVES") or Instance.new("Model")
+			saves.Name = "RBX_ANIMSAVES"
+			saves.Parent = ServerStorage
+			local old = saves:FindFirstChild(model.Name)
+			if old and old:IsA("ObjectValue") and old:GetAttribute("RobloxStudioBridge") then
+				old:Destroy()
+			end
+			local holder = Instance.new("ObjectValue")
+			holder.Name = model.Name
+			holder.Value = model
+			holder:SetAttribute("RobloxStudioBridge", true)
+			for _, anim in ipairs(folder:GetChildren()) do
+				local kfs = anim:FindFirstChildOfClass("KeyframeSequence")
+				if kfs then
+					kfs:Clone().Parent = holder
+				end
+			end
+			holder.Parent = saves
+		end)
+	end
+	return { joints = #joints, clips = clips }
+end
+
 Ops.import_meshes = function(args)
 	local meshes = args.meshes or {}
 	if #meshes == 0 then
@@ -489,8 +699,25 @@ Ops.import_meshes = function(args)
 		table.insert(groups[key], m)
 	end
 
+	local container, rigInfo, layoutOut
+	local modelName = typeof(args.model) == "string" and args.model ~= "" and args.model or nil
 	withUndo("Roblox Studio Bridge: import from Blender", function()
 		parent = parent or getOrCreate(workspace, "Folder", "Blender Imports")
+		local outer = parent
+		if modelName then
+			-- one Model for the whole import (an animal, a prop): sending it again replaces it
+			for _, child in ipairs(parent:GetChildren()) do
+				if child:GetAttribute("RobloxStudioBridgeModel") == modelName and child:GetAttribute("RobloxStudioBridgeSource") == source then
+					child:Destroy()
+				end
+			end
+			container = Instance.new("Model")
+			container.Name = modelName
+			container:SetAttribute("RobloxStudioBridgeModel", modelName)
+			container:SetAttribute("RobloxStudioBridgeSource", source)
+			parent = container
+		end
+		local flat = modelName and typeof(args.rig) == "table"
 		for _, key in ipairs(order) do
 			local entries = groups[key]
 			for _, child in ipairs(parent:GetChildren()) do
@@ -499,7 +726,7 @@ Ops.import_meshes = function(args)
 				end
 			end
 			local model
-			if #entries > 1 then
+			if #entries > 1 and not flat then
 				model = Instance.new("Model")
 				model.Name = key
 				model:SetAttribute("RobloxStudioBridgeObject", key)
@@ -508,8 +735,11 @@ Ops.import_meshes = function(args)
 			for _, m in ipairs(entries) do
 				local em = buildEditableMesh(m)
 				local part = createMeshPart(em)
-				part.Name = model and tostring(m.name or key) or key
+				part.Name = (model or flat) and tostring(m.name or key) or key
 				part.Anchored = true
+				if m.joint then
+					part:SetAttribute("RobloxStudioBridgeJoint", tostring(m.joint))
+				end
 				local c = m.center or { 0, 0, 0 }
 				part.CFrame = CFrame.new(c[1], c[2], c[3])
 				local img = imageFor(m.texture)
@@ -555,6 +785,24 @@ Ops.import_meshes = function(args)
 				table.insert(createdInstances, model)
 			end
 		end
+		if container then
+			createdInstances = { container }
+			if typeof(args.rig) == "table" then
+				rigInfo = buildRig(container, args.rig, warnings)
+			end
+			if not container.PrimaryPart then
+				container.WorldPivot = CFrame.new((container:GetBoundingBox()).Position)
+			end
+			-- side by side with the other models of a batch, standing on the ground
+			local lay = args.layout
+			if typeof(lay) == "table" then
+				local cf, size = container:GetBoundingBox()
+				local target = Vector3.new((tonumber(lay.x) or 0) + size.X / 2, (tonumber(lay.ground) or 0) + size.Y / 2, tonumber(lay.z) or 0)
+				container:PivotTo(container:GetPivot() + (target - cf.Position))
+				layoutOut = { next_x = (tonumber(lay.x) or 0) + size.X + (tonumber(lay.gap) or 4) }
+			end
+			container.Parent = outer
+		end
 	end)
 
 	local created = {}
@@ -563,7 +811,12 @@ Ops.import_meshes = function(args)
 	end
 	Selection:Set(createdInstances)
 	log(("Imported %d object(s) from Blender"):format(#created))
-	return { created = created, warnings = warnings }
+	local size
+	if container then
+		local _, sz = container:GetBoundingBox()
+		size = { sz.X, sz.Y, sz.Z }
+	end
+	return { created = created, warnings = warnings, rig = rigInfo, layout = layoutOut, size = size }
 end
 
 --------------------------------------------------------------------------------
@@ -1063,9 +1316,16 @@ Ops.publish_assets = function(args)
 			table.insert(items, { inst, live })
 		end
 	end
-	if #items == 0 then
+	local anims = {}
+	for _, anim in ipairs(CollectionService:GetTagged(TEMP_ANIM_TAG)) do
+		if anim:IsA("Animation") and anim:IsDescendantOf(game) and inScope(anim) and anim:FindFirstChildOfClass("KeyframeSequence") then
+			table.insert(anims, anim)
+		end
+	end
+	if #items == 0 and #anims == 0 then
 		return { published = 0, skipped = 0, failed = {}, note = "Nothing to publish." }
 	end
+	local animFailed = false
 	withUndo("Roblox Studio Bridge: publish assets", function()
 		for _, item in ipairs(items) do
 			local inst, live = item[1], item[2]
@@ -1107,9 +1367,34 @@ Ops.publish_assets = function(args)
 				table.insert(failed, inst:GetFullName() .. ": " .. tostring(err))
 			end
 		end
+		-- Blender animations: upload the KeyframeSequence as an Animation asset, then use its id
+		for _, anim in ipairs(anims) do
+			local kfs = anim:FindFirstChildOfClass("KeyframeSequence")
+			local model = anim:FindFirstAncestorOfClass("Model")
+			local name = string.sub((model and (model.Name .. " ") or "") .. anim.Name, 1, 50)
+			local ok, err = pcall(function()
+				local result, assetId = AssetService:CreateAssetAsync(kfs, Enum.AssetType.Animation, { Name = name, Description = "Imported with Roblox Studio Bridge" })
+				if result ~= Enum.CreateAssetResult.Success then
+					error("animation upload: " .. tostring(result), 0)
+				end
+				anim.AnimationId = "rbxassetid://" .. tostring(assetId)
+				anim:SetAttribute(TEMP_ANIM_ATTR, nil)
+				CollectionService:RemoveTag(anim, TEMP_ANIM_TAG)
+				published += 1
+				table.insert(assets, { path = anim:GetFullName(), name = anim.Name, animation_id = assetId })
+			end)
+			if not ok then
+				table.insert(failed, anim:GetFullName() .. ": " .. tostring(err))
+				animFailed = true
+			end
+		end
 	end, true)
 	log(("Published %d asset(s)"):format(published))
-	return { published = published, skipped = skipped, failed = failed, assets = assets }
+	local note
+	if animFailed then
+		note = "Some animations could not be uploaded from the plugin. Publish them from Studio's Animation Editor: select the model, open the Animation Editor, load the animation (it is in the editor's saved list), then use Publish to Roblox, and put the new id into the Animation's AnimationId."
+	end
+	return { published = published, skipped = skipped, failed = failed, assets = assets, note = note }
 end
 
 --------------------------------------------------------------------------------
@@ -1904,13 +2189,47 @@ end
 --------------------------------------------------------------------------------
 
 local session = nil
+-- A test that was stopped with Studio's own Stop button (or that crashed) can leave the Execute*Async call above
+-- without an answer, so the session looks "running" forever while Studio is idle. Once Studio is back in edit mode
+-- for a while, such a session is over.
+local STALE_SESSION_S = 12
 
-Ops.playtest_start = function(args)
-	local okActive, editActive = pcall(function()
+local function editModeActive()
+	local ok, v = pcall(function()
 		return StudioTestService.EditModeActive
 	end)
-	if (okActive and editActive == false) or RunService:IsRunning() or (session and not session.done) then
-		return { already = true, note = "a playtest is already running" }
+	if ok and typeof(v) == "boolean" then
+		return v
+	end
+	return nil
+end
+
+local function sessionRunning()
+	if not session or session.done then
+		return false
+	end
+	if editModeActive() == true and os.time() - session.started >= STALE_SESSION_S then
+		session.done = true
+		session.ok = false
+		session.stale = true
+		session.result = "ended (Studio was back in edit mode)"
+		session.ended = os.time()
+		log("Cleared a playtest record that had ended without telling the bridge")
+		return false
+	end
+	return true
+end
+
+Ops.playtest_start = function(args)
+	local editActive = editModeActive()
+	local running = sessionRunning()
+	if editActive == false or RunService:IsRunning() or running then
+		return {
+			already = true,
+			reason = editActive == false and "studio_testing" or (running and "session" or "running"),
+			session_age = session and (os.time() - session.started) or nil,
+			note = "a playtest is already running",
+		}
 	end
 	local mode = tostring(args.mode or "play")
 	local players = math.clamp(math.floor(tonumber(args.players) or 1), 1, 8)
@@ -1941,13 +2260,37 @@ Ops.playtest_start = function(args)
 end
 
 Ops.playtest_status = function()
-	local okActive, editActive = pcall(function()
-		return StudioTestService.EditModeActive
-	end)
+	local wasStale = session and not session.done
+	local running = sessionRunning()
+	local editActive = editModeActive()
+	local edit = editActive
+	if edit == nil then
+		edit = not RunService:IsRunning()
+	end
 	return {
-		edit_mode = okActive and editActive or not RunService:IsRunning(),
+		edit_mode = edit,
+		edit_mode_known = editActive ~= nil,
+		session_running = running,
+		stale_cleared = (wasStale and session and session.stale) or nil,
 		session = session and { mode = session.mode, players = session.players, done = session.done, ok = session.ok, result = session.result, started = session.started, ended = session.ended } or nil,
 	}
+end
+
+-- The bridge found no playtest connected although a test looked "running": forget it (and ask Studio to stop).
+Ops.playtest_reset = function(args)
+	if session and not session.done then
+		session.done = true
+		session.ok = false
+		session.stale = true
+		session.result = "cleared by the bridge (no playtest was connected)"
+		session.ended = os.time()
+	end
+	if typeof(args) == "table" and args.stop then
+		pcall(function()
+			RunService:Stop()
+		end)
+	end
+	return Ops.playtest_status()
 end
 
 Ops.playtest_stop = function()
@@ -3189,6 +3532,69 @@ Ops.export_scripts = function(args)
 	return { scripts = out }
 end
 
+-- Everything the place check needs (bridge/place-check.js): scripts, settings the published game depends on,
+-- unpublished bridge assets and animations.
+local PLACE_SCRIPT_ROOTS = { "Workspace", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "Lighting", "SoundService", "Teams", "TextChatService", "Chat" }
+Ops.place_scan = function(args)
+	local scripts, total = {}, 0
+	for _, name in ipairs(PLACE_SCRIPT_ROOTS) do
+		local okS, svc = pcall(function()
+			return name == "Workspace" and workspace or game:FindService(name)
+		end)
+		if okS and svc then
+			local okD, desc = pcall(svc.GetDescendants, svc)
+			for _, d in ipairs(okD and desc or {}) do
+				if SCRIPT_CLASS[d.ClassName] then
+					local src = editorSource(d)
+					total += #src
+					if total > 40 * 1024 * 1024 then
+						error("more than 40 MB of scripts", 0)
+					end
+					table.insert(scripts, { path = splitPath(d:GetFullName()), class = d.ClassName, source = src })
+				end
+			end
+		end
+	end
+	local settings = {}
+	pcall(function()
+		settings.http_enabled = HttpService.HttpEnabled
+	end)
+	pcall(function()
+		settings.loadstring_enabled = game:GetService("ServerScriptService").LoadStringEnabled
+	end)
+	pcall(function()
+		settings.streaming_enabled = workspace.StreamingEnabled
+	end)
+	local temp = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Animation") and d:GetAttribute(TEMP_ANIM_ATTR) then
+			table.insert(temp, d:GetFullName())
+		end
+	end
+	for _, name in ipairs({ "ReplicatedStorage", "ServerStorage" }) do
+		local svc = game:FindService(name)
+		if svc then
+			for _, d in ipairs(svc:GetDescendants()) do
+				if d:IsA("Animation") and d:GetAttribute(TEMP_ANIM_ATTR) then
+					table.insert(temp, d:GetFullName())
+				end
+			end
+		end
+	end
+	return {
+		key = placeKey(),
+		place = game.Name,
+		place_id = game.PlaceId,
+		game_id = game.GameId,
+		place_version = game.PlaceVersion,
+		session = SID,
+		scripts = scripts,
+		settings = settings,
+		live = liveSummary(),
+		temp_animations = temp,
+	}
+end
+
 Ops.place_key = function()
 	return { key = placeKey(), place = game.Name, place_id = game.PlaceId }
 end
@@ -3482,6 +3888,48 @@ local function connect()
 			task.wait(4)
 		end
 	end)
+	-- Place check (bridge/place-check.js): when a place opens, and every 10 minutes when its scripts changed, the
+	-- bridge compares it with earlier copies and with the project folder, and checks what the published game needs.
+	-- Problems are shown here and in the Output window, so an old save is noticed before it is published.
+	if not PLAY_ROLE then
+		task.spawn(function()
+			task.wait(8)
+			local lastPrint, lastShown
+			while state.connected and state.generation == gen do
+				if state.online then
+					local ok, scan = pcall(Ops.place_scan, {})
+					if ok then
+						local size = 0
+						for _, sc in ipairs(scan.scripts) do
+							size += #sc.source
+						end
+						local fp = ("%d:%d:%d:%d"):format(#scan.scripts, size, scan.place_version or 0, scan.place_id or 0)
+						if fp ~= lastPrint then
+							local data = request("POST", "/place/check", scan)
+							if data and typeof(data.problems) == "table" then
+								lastPrint = fp
+								state.placeCheck = data
+								if data.text ~= lastShown then
+									lastShown = data.text
+									for _, p in ipairs(data.problems) do
+										if p.level == "error" then
+											log("Place check: " .. tostring(p.text), "error")
+										elseif p.level == "warn" then
+											log("Place check: " .. tostring(p.text), "warn")
+											warn("[Roblox Studio Bridge] Place check: " .. tostring(p.text))
+										end
+									end
+								end
+							end
+						end
+					end
+					task.wait(600)
+				else
+					task.wait(5)
+				end
+			end
+		end)
+	end
 end
 
 local function disconnect()
@@ -3500,6 +3948,9 @@ if PLAY_ROLE then
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local RELAY = "RobloxStudioBridgeRelay"
 
+	-- right away, before the game's scripts load the animations (no bridge needed for this)
+	pcall(reregisterAnimations)
+
 	-- live Blender meshes / Figma images are not part of the playtest's copy of the place: rebuild them here
 	local rebuilding = false
 	local function rebuildLive()
@@ -3508,7 +3959,14 @@ if PLAY_ROLE then
 		end
 		rebuilding = true
 		local r = restoreLiveAssets(false)
+		local nAnim, animFailed = reregisterAnimations()
 		rebuilding = false
+		if nAnim > 0 and PLAY_ROLE == "server" then
+			print(("[Roblox Studio Bridge] %d Blender animation(s) ready for this playtest (not published yet: they will not play in the published game)"):format(nAnim))
+		end
+		for _, f in ipairs(animFailed) do
+			warn("[Roblox Studio Bridge] animation not registered: " .. f)
+		end
 		if r.restored > 0 then
 			print(("[Roblox Studio Bridge] rebuilt %d live mesh(es)/image(s) for this playtest (%s)"):format(r.restored, PLAY_ROLE))
 		end
@@ -3522,7 +3980,7 @@ if PLAY_ROLE then
 	end
 	-- ones that arrive later (streamed in, cloned by scripts, UI given to a player)
 	local pendingRebuild = false
-	CollectionService:GetInstanceAddedSignal(TAG_LIVE):Connect(function()
+	local function later()
 		if pendingRebuild then
 			return
 		end
@@ -3531,7 +3989,9 @@ if PLAY_ROLE then
 			pendingRebuild = false
 			rebuildLive()
 		end)
-	end)
+	end
+	CollectionService:GetInstanceAddedSignal(TAG_LIVE):Connect(later)
+	CollectionService:GetInstanceAddedSignal(TEMP_ANIM_TAG):Connect(later)
 
 	if PLAY_ROLE == "client" then
 		task.spawn(function()
@@ -3846,7 +4306,7 @@ renderLog = function()
 			Font = Enum.Font.Code,
 			TextSize = 13,
 			LayoutOrder = i,
-			TextColor3 = entry[2] == "error" and Color3.fromRGB(235, 87, 87) or theme:GetColor(C.MainText),
+			TextColor3 = entry[2] == "error" and Color3.fromRGB(235, 87, 87) or entry[2] == "warn" and Color3.fromRGB(232, 184, 74) or theme:GetColor(C.MainText),
 		}, logFrame)
 	end
 	logFrame.CanvasPosition = Vector2.new(0, 1e6)
@@ -3891,6 +4351,13 @@ plugin.Unloading:Connect(function()
 end)
 
 log("Roblox Studio Bridge " .. VERSION .. " loaded")
+-- Blender animations that are not published yet have Studio-only ids that end with the session: make new ones
+task.defer(function()
+	local n = reregisterAnimations()
+	if n > 0 then
+		log(("%d Blender animation(s) ready in Studio (publish them with roblox_publish_assets for the published game)"):format(n))
+	end
+end)
 if config.autoConnect then
 	connect()
 end
